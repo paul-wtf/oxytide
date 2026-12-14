@@ -6,6 +6,31 @@ use std::path::Path;
 /// Write `bytes` to `path` so that it is either the old or the new file, never half of one, and
 /// (on Unix) readable only by this user. The folder is created (private, too) if needed.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic(path, bytes, true)
+}
+
+/// As `write_private`, without waiting for the disk: for caches, where losing the newest file in a
+/// power cut costs only a download.
+pub fn write_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic(path, bytes, false)
+}
+
+/// Read a file of at most `max` bytes; a bigger one is not ours to read.
+pub fn read_limited(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > max {
+        return Err(std::io::Error::other("file too large"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(std::io::Error::other("file too large"));
+    }
+    Ok(bytes)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
     create_private_dir(dir)?;
     let name = path.file_name().ok_or_else(|| std::io::Error::other("no file name"))?;
@@ -29,7 +54,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         drop(file);
         std::fs::rename(&tmp, path)
     })();

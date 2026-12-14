@@ -3,7 +3,9 @@
 mod eq_view;
 mod themes_ui;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use crate::lru::Lru;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -206,14 +208,14 @@ pub struct App {
     audio: Audio,
     discord: Discord,
     /// Release types of albums found out so far (`None`: the lookup failed).
-    album_meta: HashMap<u64, Option<crate::presence::AlbumMeta>>,
+    album_meta: Lru<u64, Option<crate::presence::AlbumMeta>>,
     /// The audio quality of the song, for the status's {quality}.
     discord_quality: String,
     /// Which text field of the Discord settings was used last (a clicked variable goes there).
     discord_focus: usize,
     album_asked: HashSet<u64>,
     /// Pictures of artists whose songs did not bring one along (`None`: asked, nothing there yet).
-    artist_pics: HashMap<u64, Option<String>>,
+    artist_pics: Lru<u64, Option<String>>,
     /// A song whose Discord line waits for its album's type: (track id, since when).
     discord_wait: Option<(u64, Instant)>,
 
@@ -233,7 +235,7 @@ pub struct App {
     history: Vec<Loc>,
     forward_history: Vec<Loc>,
     current_artist: Option<u64>,
-    artist_pages: HashMap<u64, ArtistPage>,
+    artist_pages: Lru<u64, ArtistPage>,
     artist_all_tracks: bool,
     link_rx: std::sync::mpsc::Receiver<String>,
     home: Vec<(String, Vec<Playlist>)>,
@@ -351,12 +353,12 @@ pub struct App {
     eq_selected: usize,
     eq_new_name: String,
 
-    textures: HashMap<String, TextureHandle>,
+    textures: Textures,
     requested: HashSet<String>,
     /// Colours sampled from each loaded cover, used for the wallpaper.
-    palettes: HashMap<String, [Color32; 3]>,
+    palettes: Lru<String, [Color32; 3]>,
     /// Tiny blurred copies of covers, stretched behind the UI.
-    blur_tex: HashMap<String, TextureHandle>,
+    blur_tex: Lru<String, TextureHandle>,
     /// The wallpaper colours currently shown (eased towards the song's).
     bg_colors: [Color32; 3],
     /// The interface colours currently shown (eased the same way).
@@ -414,11 +416,11 @@ impl App {
             net,
             audio,
             discord,
-            album_meta: HashMap::new(),
+            album_meta: Lru::new(METADATA_ENTRIES),
             discord_quality: String::new(),
             discord_focus: 1,
             album_asked: HashSet::new(),
-            artist_pics: HashMap::new(),
+            artist_pics: Lru::new(METADATA_ENTRIES),
             discord_wait: None,
             user,
             device_code: None,
@@ -434,7 +436,7 @@ impl App {
             history: Vec::new(),
             forward_history: Vec::new(),
             current_artist: None,
-            artist_pages: HashMap::new(),
+            artist_pages: Lru::new(ARTIST_PAGES),
             artist_all_tracks: false,
             link_rx: if cfg!(debug_assertions) && std::env::var_os("OXYTIDE_SHOT").is_some() {
                 std::sync::mpsc::channel().1
@@ -520,10 +522,10 @@ impl App {
             eq_preset: None,
             eq_selected: 0,
             eq_new_name: String::new(),
-            textures: HashMap::new(),
+            textures: Lru::new(TEXTURE_BYTES),
             requested: HashSet::new(),
-            palettes: HashMap::new(),
-            blur_tex: HashMap::new(),
+            palettes: Lru::new(METADATA_ENTRIES),
+            blur_tex: Lru::new(BACKDROPS),
             bg_colors: ui::DEFAULT_PALETTE,
             theme: ui::Theme::default(),
             theme_glide: ui::Glide::new(ui::Theme::default()),
@@ -750,11 +752,11 @@ impl App {
                     self.make_wallpaper(&url, &rgba, width, height);
                     let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
                     let texture = ctx.load_texture(&url, image, egui::TextureOptions::LINEAR);
-                    self.textures.insert(url, texture);
+                    self.insert_texture(url, texture);
                 }
                 Ev::Artist(page) => {
                     let id = page.artist.id;
-                    self.artist_pages.insert(id, *page);
+                    self.artist_pages.insert(id, *page, 1);
                 }
                 Ev::ImportStart { job, name, cover, tracks } => {
                     if job == self.import_job {
@@ -1187,7 +1189,7 @@ impl App {
         // the artist's picture, if the song did not bring it along
         if let Some(artist) = track.artist_list().into_iter().next() {
             if artist.picture.is_none() && artist.id != 0 && !self.artist_pics.contains_key(&artist.id) {
-                self.artist_pics.insert(artist.id, None);
+                self.artist_pics.insert(artist.id, None, 1);
                 self.net.send(Cmd::ArtistPicture { id: artist.id });
             }
         }
@@ -1198,6 +1200,9 @@ impl App {
         match self.album_meta.get(&album_id).cloned() {
             Some(meta) => self.send_discord_track(track, meta.as_ref()),
             None => {
+                if self.album_asked.len() >= METADATA_ENTRIES {
+                    self.album_asked.clear();
+                }
                 if self.album_asked.insert(album_id) {
                     self.net.send(Cmd::AlbumInfo { id: album_id });
                 }
@@ -1252,7 +1257,7 @@ impl App {
             self.artist_pics.remove(&id);
             return;
         };
-        self.artist_pics.insert(id, Some(picture));
+        self.artist_pics.insert(id, Some(picture), 1);
         // (a song that still waits for its album's details is sent with the picture anyway)
         if self.discord_wait.is_some() || self.loading.is_some() {
             return;
@@ -1265,7 +1270,7 @@ impl App {
 
     /// The album's details arrived (or did not): send the waiting song now.
     fn album_meta_known(&mut self, id: u64, meta: Option<crate::presence::AlbumMeta>) {
-        self.album_meta.insert(id, meta.clone());
+        self.album_meta.insert(id, meta.clone(), 1);
         let waiting = self.discord_wait.map(|(t, _)| t);
         if let Some(track) = self.current.clone().filter(|t| Some(t.id) == waiting && t.album.as_ref().map(|a| a.id) == Some(id)) {
             self.discord_wait = None;
@@ -1586,10 +1591,10 @@ impl App {
         self.view = View::Artist;
         self.current_artist = Some(id);
         self.artist_all_tracks = false;
-        self.artist_pages.entry(id).or_insert_with(|| ArtistPage {
-            artist: hint.unwrap_or(Artist { id, ..Default::default() }),
-            ..Default::default()
-        });
+        if !self.artist_pages.contains_key(&id) {
+            let page = ArtistPage { artist: hint.unwrap_or(Artist { id, ..Default::default() }), ..Default::default() };
+            self.artist_pages.insert(id, page, 1);
+        }
         self.net.send(Cmd::LoadArtist { id });
     }
 
@@ -1699,21 +1704,23 @@ impl App {
         if self.blur_tex.contains_key(url) || self.wallpaper_url().as_deref() != Some(url) {
             return;
         }
-        self.palettes.insert(url.to_string(), ui::palette_from_rgba(rgba, width, height));
+        self.palettes.insert(url.to_string(), ui::palette_from_rgba(rgba, width, height), 1);
         let thumb = ui::blur_thumb(rgba, width, height);
         let tex = ctx.load_texture(format!("bg:{url}"), thumb, egui::TextureOptions::LINEAR);
-        self.blur_tex.insert(url.to_string(), tex);
+        self.blur_tex.insert(url.to_string(), tex, 1);
     }
 
     /// The cover may have been loaded before it became the current one: build
     /// its backdrop from the disk cache then.
     fn ensure_wallpaper(&mut self) {
         let Some(url) = self.wallpaper_url() else { return };
+        if self.wall_tried.len() > 256 {
+            self.wall_tried.clear();
+        }
         if self.blur_tex.contains_key(&url) || !self.textures.contains_key(&url) || !self.wall_tried.insert(url.clone()) {
             return;
         }
-        if let Some(img) = crate::net::cached_cover(&url).and_then(|b| image::load_from_memory(&b).ok()) {
-            let rgba = img.to_rgba8();
+        if let Some(rgba) = crate::net::cached_cover(&url).and_then(|b| crate::net::decode_cover(&b)) {
             self.make_wallpaper(&url, rgba.as_raw(), rgba.width() as usize, rgba.height() as usize);
         }
     }
@@ -1725,17 +1732,16 @@ impl App {
         }
         // Covers already on disk are decoded right away (a few per frame) so
         // they are there on the first frame instead of popping in later.
-        if self.sync_budget > 0 && !self.requested.contains(url) {
+        if self.sync_budget > 0 && self.frame_at.elapsed() < SYNC_DECODE_TIME && !self.requested.contains(url) {
             if let Some(bytes) = crate::net::cached_cover(url) {
-                if let Ok(img) = image::load_from_memory(&bytes) {
+                if let Some(rgba) = crate::net::decode_cover(&bytes) {
                     self.sync_budget -= 1;
-                    let rgba = img.to_rgba8();
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     let pixels = rgba.as_raw();
                     self.make_wallpaper(url, pixels, size[0], size[1]);
                     let image = egui::ColorImage::from_rgba_unmultiplied(size, pixels);
                     let texture = ctx.load_texture(url, image, egui::TextureOptions::LINEAR);
-                    self.textures.insert(url.to_string(), texture);
+                    self.insert_texture(url.to_string(), texture);
                     self.requested.insert(url.to_string());
                     ctx.request_repaint();
                     return;
@@ -1744,6 +1750,14 @@ impl App {
         }
         if self.requested.insert(url.to_string()) {
             self.net.send(Cmd::Image(url.to_string()));
+        }
+    }
+
+    /// Keep a cover texture; covers that had to make room can be asked for again.
+    fn insert_texture(&mut self, url: String, texture: TextureHandle) {
+        let [w, h] = texture.size();
+        for dropped in self.textures.insert(url, texture, w * h * 4) {
+            self.requested.remove(&dropped);
         }
     }
 
@@ -3269,7 +3283,7 @@ impl App {
                         "https://local-cover.invalid/{uuid}/{}",
                         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
                     );
-                    self.textures.insert(key.clone(), tex);
+                    self.insert_texture(key.clone(), tex);
                     for pl in &mut self.playlists {
                         if pl.uuid == uuid {
                             pl.square_image = Some(key.clone());
@@ -4977,6 +4991,8 @@ impl eframe::App for App {
             std::thread::sleep(FRAME_GAP.saturating_sub(self.frame_at.elapsed()));
         }
         self.frame_at = Instant::now();
+        self.textures.next_frame();
+        self.blur_tex.next_frame();
         #[cfg(debug_assertions)]
         self.debug_shot(ctx);
         self.sync_budget = 24;
@@ -5212,6 +5228,20 @@ impl eframe::App for App {
 
 // ------------------------------------------------------------- free helpers
 
+/// Cover textures kept at most (bytes on the GPU); what is on screen stays regardless.
+const TEXTURE_BYTES: usize = 96 * 1024 * 1024;
+/// Covers on disk are decoded in the frame (no pop-in) only while the frame has not taken this long;
+/// the rest come from the network worker's threads.
+const SYNC_DECODE_TIME: Duration = Duration::from_millis(6);
+/// Blurred backdrops kept: the current one, the one fading out and a few for going back.
+const BACKDROPS: usize = 4;
+/// Small things kept per album, artist or cover (Discord details, pictures, palettes).
+const METADATA_ENTRIES: usize = 2048;
+/// Artist pages kept for going back.
+const ARTIST_PAGES: usize = 32;
+
+type Textures = crate::lru::Lru<String, TextureHandle>;
+
 /// The shortest time between two frames on Wayland.
 const FRAME_GAP: Duration = Duration::from_micros(6_900);
 /// Windows can hide a window and show it again as it was; elsewhere going to the tray closes it.
@@ -5309,7 +5339,7 @@ fn section(
 
 fn cover(
     ui: &mut egui::Ui,
-    textures: &HashMap<String, TextureHandle>,
+    textures: &Textures,
     url: Option<&str>,
     size: f32,
 ) -> egui::Response {
@@ -5320,7 +5350,7 @@ fn cover(
 
 fn paint_cover(
     ui: &egui::Ui,
-    textures: &HashMap<String, TextureHandle>,
+    textures: &Textures,
     url: Option<&str>,
     rect: egui::Rect,
 ) {
@@ -5329,7 +5359,7 @@ fn paint_cover(
 
 fn paint_cover_r(
     ui: &egui::Ui,
-    textures: &HashMap<String, TextureHandle>,
+    textures: &Textures,
     url: Option<&str>,
     rect: egui::Rect,
     radius: f32,
@@ -5474,7 +5504,7 @@ fn share_menu(ui: &mut egui::Ui, target: &mut Option<ShareTarget>) {
 
 fn track_row(
     ui: &mut egui::Ui,
-    textures: &HashMap<String, TextureHandle>,
+    textures: &Textures,
     number: usize,
     track: &Track,
     is_current: bool,
@@ -5654,7 +5684,7 @@ fn queue_heading(ui: &mut egui::Ui, title: &str, action: Option<&str>) -> bool {
 /// One compact queue entry; the current track is not clickable.
 fn queue_row(
     ui: &mut egui::Ui,
-    textures: &HashMap<String, TextureHandle>,
+    textures: &Textures,
     track: &Track,
     current: bool,
     want: &mut Vec<String>,
@@ -5735,7 +5765,7 @@ fn credit_role(role: &str) -> String {
 /// One import entry: checkbox, TIDAL match and status. True when clicked.
 fn import_row(
     ui: &mut egui::Ui,
-    textures: &HashMap<String, TextureHandle>,
+    textures: &Textures,
     item: &ImportItem,
     want: &mut Vec<String>,
 ) -> bool {
@@ -6027,7 +6057,7 @@ fn playlist_menu(ui: &mut egui::Ui, st: &CardState, action: &mut Option<PlAction
 /// A square media card (album, playlist, mix) or a round one (artist).
 fn media_card(
     ui: &mut egui::Ui,
-    textures: &HashMap<String, TextureHandle>,
+    textures: &Textures,
     url: Option<&str>,
     liked: bool,
     round: bool,
@@ -6142,7 +6172,7 @@ fn home_row(ui: &mut egui::Ui, active: bool, reveal: f32) -> bool {
 
 fn library_row(
     ui: &mut egui::Ui,
-    textures: &HashMap<String, TextureHandle>,
+    textures: &Textures,
     liked: bool,
     cover_url: Option<&str>,
     title: &str,

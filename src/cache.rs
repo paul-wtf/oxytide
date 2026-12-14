@@ -16,18 +16,24 @@ fn file(name: &str) -> Option<PathBuf> {
     dir().map(|d| d.join(format!("{safe}.json")))
 }
 
+/// The biggest list file read back (a playlist of 10 000 songs is about 15 MB).
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+
 pub fn read<T: DeserializeOwned>(name: &str) -> Option<T> {
-    let text = std::fs::read_to_string(file(name)?).ok()?;
-    serde_json::from_str(&text).ok()
+    let bytes = crate::fsx::read_limited(&file(name)?, MAX_FILE).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
+/// Store a list: private to this user (it shows what they listen to) and never half written.
 pub fn write<T: Serialize>(name: &str, value: &T) {
     let Some(path) = file(name) else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string(value) {
-        let _ = std::fs::write(path, text);
+    match serde_json::to_vec(value) {
+        Ok(bytes) => {
+            if let Err(e) = crate::fsx::write_cache(&path, &bytes) {
+                log::debug!("could not cache {name}: {e}");
+            }
+        }
+        Err(e) => log::debug!("could not cache {name}: {e}"),
     }
 }
 

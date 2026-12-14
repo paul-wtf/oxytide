@@ -24,6 +24,7 @@ mod link;
 mod markdown;
 mod login;
 mod lyrics;
+mod lru;
 mod model;
 mod nav;
 #[cfg(target_os = "linux")]

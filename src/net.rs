@@ -865,8 +865,29 @@ async fn load_home(client: &mut TidalClient, ev: &Sender<Ev>) {
 
 /// Raw bytes of a cover from the disk cache, if present.
 pub fn cached_cover(url: &str) -> Option<Vec<u8>> {
-    std::fs::read(cache_file(url)?).ok()
+    crate::fsx::read_limited(&cache_file(url)?, MAX_IMAGE_BYTES).ok()
 }
+
+/// Decode a cover, refusing pictures that would unpack to far more than any cover.
+pub fn decode_cover(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_COVER_SIDE);
+    limits.max_image_height = Some(MAX_COVER_SIDE);
+    limits.max_alloc = Some(MAX_COVER_ALLOC);
+    reader.limits(limits);
+    match reader.decode() {
+        Ok(img) => Some(img.to_rgba8()),
+        Err(e) => {
+            log::warn!("cover decode failed: {e}");
+            None
+        }
+    }
+}
+
+/// TIDAL's biggest covers are 1280 px (artist pictures 750, videos 1280): room to spare.
+const MAX_COVER_SIDE: u32 = 4096;
+const MAX_COVER_ALLOC: u64 = 96 * 1024 * 1024;
 
 /// Upper bound for the on-disk cover cache.
 const CACHE_LIMIT_BYTES: u64 = 400 * 1024 * 1024;
@@ -915,8 +936,9 @@ async fn fetch_image(http: reqwest::Client, url: String, ev: Sender<Ev>) {
     let path = cache_file(&url);
 
     // 1) disk cache
-    if let Some(path) = &path {
-        if let Ok(bytes) = tokio::fs::read(path).await {
+    if let Some(path) = path.clone() {
+        let read = path.clone();
+        if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || crate::fsx::read_limited(&read, MAX_IMAGE_BYTES)).await {
             if decode_and_send(&url, bytes, &ev).await {
                 return;
             }
@@ -936,10 +958,7 @@ async fn fetch_image(http: reqwest::Client, url: String, ev: Sender<Ev>) {
     };
     if decode_and_send(&url, bytes.clone(), &ev).await {
         if let Some(path) = path {
-            if let Some(dir) = path.parent() {
-                let _ = tokio::fs::create_dir_all(dir).await;
-            }
-            let _ = tokio::fs::write(&path, &bytes).await;
+            let _ = tokio::task::spawn_blocking(move || crate::fsx::write_cache(&path, &bytes)).await;
         }
     }
 }
@@ -956,33 +975,10 @@ async fn decode_and_send(url: &str, bytes: Vec<u8>, ev: &Sender<Ev>) -> bool {
 
 /// Decode and forward an image; false if the bytes are not a usable image.
 fn send_image(url: &str, bytes: &[u8], ev: &Sender<Ev>) -> bool {
-    let mut reader = match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
-    // a picture that would unpack to gigabytes is refused before it is decoded
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    match reader.decode() {
-        Ok(img) => {
-            let rgba = img.to_rgba8();
-            let (width, height) = rgba.dimensions();
-            let _ = ev.send(Ev::Image {
-                url: url.to_string(),
-                width: width as usize,
-                height: height as usize,
-                rgba: rgba.into_raw(),
-            });
-            true
-        }
-        Err(e) => {
-            log::warn!("cover decode failed: {e}");
-            false
-        }
-    }
+    let Some(rgba) = decode_cover(bytes) else { return false };
+    let (width, height) = rgba.dimensions();
+    let _ = ev.send(Ev::Image { url: url.to_string(), width: width as usize, height: height as usize, rgba: rgba.into_raw() });
+    true
 }
 
 fn send_error(ev: &Sender<Ev>, error: anyhow::Error) {

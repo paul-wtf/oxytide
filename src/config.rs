@@ -259,4 +259,29 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn settings_of_0_8_4_load_with_the_removed_options_ignored() {
+        // the options that are gone (song cache, plugins, visualizer, glow, recorder) must not
+        // cost the sign-in or any other setting
+        let old = r#"{
+            "access_token": "a", "refresh_token": "r", "user_id": 7, "user_name": "N",
+            "volume": 0.5, "tray": true, "close_to_tray": true, "stream_quality": "High",
+            "noctalia_visualizer": true, "plugins_enabled": true, "plugin_dev_mode": false,
+            "plugin_cfg": {"x": {"y": 1}}, "lyric_glow": true, "overlay_recording": true,
+            "cache_audio": true, "cache_limit_gb": 4.0, "overlay_port": 7790
+        }"#;
+        let dir = std::env::temp_dir().join(format!("oxytide-config-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, old).unwrap();
+        let s = Settings::load_from(&path);
+        assert_eq!((s.access_token.as_str(), s.refresh_token.as_str(), s.user_id), ("a", "r", Some(7)));
+        assert!(s.tray && s.close_to_tray);
+        assert_eq!(s.stream_quality, StreamQuality::High);
+        assert_eq!(s.overlay_port, 7790);
+        assert!((s.volume - 0.5).abs() < f32::EPSILON);
+        assert!(!dir.join("settings.json.broken").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
