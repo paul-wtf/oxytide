@@ -27,15 +27,6 @@ use crate::ui::{
 const COVER_ROW: u32 = 160;
 const COVER_NOW: u32 = 320;
 
-/// The sleep timer.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Sleep {
-    /// Fade out and pause at this moment.
-    At(Instant),
-    /// Stop when the current song is over.
-    EndOfTrack,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Search,
@@ -269,7 +260,6 @@ pub struct App {
     now_quality: String,
     /// Track whose stream is being resolved and loaded (rapid skips drop older ones).
     loading: Option<u64>,
-    sleep: Option<Sleep>,
     /// Tracks in a row that could not be played.
     stream_failures: u32,
     /// The song of the last session and where it stopped: play continues from there.
@@ -468,7 +458,6 @@ impl App {
             now_quality: String::new(),
             loading: None,
             stream_failures: 0,
-            sleep: None,
             resume: None,
             start_seek: None,
             position_saved: Instant::now(),
@@ -948,23 +937,8 @@ impl App {
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
                 AudioEv::Ended => {
                     if self.loading.is_none() {
-                        if self.sleep == Some(Sleep::EndOfTrack) {
-                            self.sleep = None;
-                            self.stop_at_end();
-                            self.toast("Sleep timer: playback stopped".into());
-                        } else {
-                            self.advance(true);
-                        }
+                        self.advance(true);
                     }
-                }
-                AudioEv::SleepDone { ended } => {
-                    self.sleep = None;
-                    if ended {
-                        self.stop_at_end();
-                    } else {
-                        self.playing = false;
-                    }
-                    self.toast("Sleep timer: playback stopped".into());
                 }
                 AudioEv::Error(message) => {
                     if self.loading.is_some() {
@@ -1325,13 +1299,6 @@ impl App {
         if self.current.is_none() || self.finished {
             return;
         }
-        // the sleep timer stops after this song: nothing may follow it
-        if self.sleep == Some(Sleep::EndOfTrack) {
-            if self.preload.take().is_some() {
-                self.audio.send(AudioCmd::ClearPreload);
-            }
-            return;
-        }
         let want = self
             .peek_next()
             .and_then(|(idx, pos)| self.queue.get(idx).map(|t| (idx, pos, t.id)));
@@ -1387,35 +1354,6 @@ impl App {
             playing: false,
             position: self.position,
         });
-    }
-
-    /// Switch the sleep timer on (`minutes`, or `None` for the end of the song) or off.
-    fn set_sleep(&mut self, sleep: Option<Sleep>) {
-        self.sleep = sleep;
-        self.audio.send(AudioCmd::SleepAt(match sleep {
-            Some(Sleep::At(at)) => Some(at),
-            _ => None,
-        }));
-        match sleep {
-            Some(Sleep::At(at)) => {
-                let mins = (at.saturating_duration_since(Instant::now()).as_secs() + 30) / 60;
-                self.toast(format!("Sleep timer: music stops in {mins} min"));
-            }
-            Some(Sleep::EndOfTrack) => self.toast("Sleep timer: music stops after this song".into()),
-            None => self.toast("Sleep timer off".into()),
-        }
-    }
-
-    /// What the sleep timer button says when hovered.
-    fn sleep_label(&self) -> String {
-        match self.sleep {
-            Some(Sleep::At(at)) => {
-                let left = at.saturating_duration_since(Instant::now()).as_secs();
-                format!("Sleep timer: {}:{:02} left", left / 60, left % 60)
-            }
-            Some(Sleep::EndOfTrack) => "Sleep timer: after this song".into(),
-            None => "Sleep timer".into(),
-        }
     }
 
     fn previous(&mut self) {
@@ -2043,8 +1981,6 @@ impl App {
         self.device_code = None;
         self.login_busy = false;
         self.loading = None;
-        self.sleep = None;
-        self.audio.send(AudioCmd::SleepAt(None));
         self.toast("Signed out".into());
     }
 
@@ -2522,8 +2458,6 @@ impl App {
             ui.spacing_mut().item_spacing.x = 6.0;
             want_queue = icon_button(ui, Icon::Queue, 30.0, self.queue_open).on_hover_text("Queue").clicked();
             ui.add_space(2.0);
-            self.sleep_button(ui);
-            ui.add_space(4.0);
             {
             let mut vol = self.cfg.volume;
             let slider_w = (ui.available_width() - 80.0).clamp(50.0, 120.0);
@@ -2595,55 +2529,6 @@ impl App {
         }
         if let Some(artist) = want_artist {
             self.open_artist(artist.id, Some(artist));
-        }
-    }
-
-    /// A moon in the player bar; its menu sets the sleep timer.
-    fn sleep_button(&mut self, ui: &mut egui::Ui) {
-        let on = self.sleep.is_some();
-        let color = if on { ui::accent() } else { TEXT_DIM };
-        let icon = if on { icons::MOON_STARS } else { icons::MOON };
-        let resp = ui
-            .add(egui::Label::new(RichText::new(icon).size(18.0).color(color)).sense(egui::Sense::click()))
-            .on_hover_text(self.sleep_label());
-        pointer_on_hover(&resp);
-        if on {
-            // the remaining time in the tooltip counts down
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-        }
-        let popup = egui::Id::new("sleep_timer_menu");
-        if resp.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(popup));
-        }
-        let mut pick: Option<Option<Sleep>> = None;
-        egui::popup_above_or_below_widget(
-            ui,
-            popup,
-            &resp,
-            egui::AboveOrBelow::Above,
-            egui::PopupCloseBehavior::CloseOnClick,
-            |ui| {
-                ui.set_min_width(190.0);
-                ui.label(RichText::new("Stop playing in").size(12.0).color(TEXT_DIM));
-                for mins in [15u64, 30, 45, 60, 90] {
-                    if ui.selectable_label(false, format!("{mins} minutes")).clicked() {
-                        pick = Some(Some(Sleep::At(Instant::now() + Duration::from_secs(mins * 60))));
-                    }
-                }
-                let end = self.sleep == Some(Sleep::EndOfTrack);
-                if ui.selectable_label(end, "End of this song").clicked() {
-                    pick = Some(Some(Sleep::EndOfTrack));
-                }
-                if self.sleep.is_some() {
-                    ui.separator();
-                    if ui.selectable_label(false, "Turn off").clicked() {
-                        pick = Some(None);
-                    }
-                }
-            },
-        );
-        if let Some(sleep) = pick {
-            self.set_sleep(sleep);
         }
     }
 

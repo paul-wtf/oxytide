@@ -63,8 +63,6 @@ pub enum AudioCmd {
     },
     /// Make all songs about equally loud (ReplayGain), or play them as mastered.
     SetNormalize(bool),
-    /// Fade out and pause at this moment (`None`: no sleep timer).
-    SleepAt(Option<Instant>),
     ClearPreload,
     /// Silence whatever plays right now (a skip is under way) without closing the device.
     Halt,
@@ -100,14 +98,8 @@ pub enum AudioEv {
     /// The next track could not be downloaded ahead of time.
     PreloadFailed { track_id: u64 },
     Ended,
-    /// The sleep timer ran out and playback was faded out and paused (`ended`: the song ended
-    /// during the fade, nothing is loaded any more).
-    SleepDone { ended: bool },
     Error(String),
 }
-
-/// How long the music fades out when the sleep timer runs out.
-const SLEEP_FADE: Duration = Duration::from_secs(10);
 
 /// Handle used by the UI thread.
 pub struct Audio {
@@ -213,9 +205,6 @@ struct Engine {
     last_progress: Instant,
     /// The song is over, but the next one is still downloading: since when.
     ended_at: Option<Instant>,
-    /// When the sleep timer runs out, and when its fade-out is over.
-    sleep_at: Option<Instant>,
-    sleep_fade: Option<Instant>,
 }
 
 impl Engine {
@@ -237,50 +226,7 @@ impl Engine {
             next_id: 0,
             last_progress: Instant::now(),
             ended_at: None,
-            sleep_at: None,
-            sleep_fade: None,
         }
-    }
-
-    /// The sleep timer: start the fade when it is due, pause when the fade is over.
-    fn tick_sleep(&mut self, ev: &Sender<AudioEv>) {
-        let now = Instant::now();
-        if self.sleep_at.is_some_and(|at| now >= at) {
-            self.sleep_at = None;
-            match &self.cur {
-                Some(cur) if !cur.player.is_paused() => {
-                    cur.gain.fade_to(0.0, SLEEP_FADE.as_secs_f32(), 0.0);
-                    self.next = None;
-                    self.sleep_fade = Some(now + SLEEP_FADE);
-                }
-                // nothing plays: nothing to stop
-                _ => {
-                    let _ = ev.send(AudioEv::SleepDone { ended: self.cur.is_none() });
-                }
-            }
-        }
-        if self.sleep_fade.is_some_and(|end| now >= end) {
-            self.finish_sleep(ev);
-        }
-    }
-
-    /// End the sleep fade: pause, and the next play is at full level again.
-    fn finish_sleep(&mut self, ev: &Sender<AudioEv>) {
-        self.sleep_fade = None;
-        for old in self.fading.drain(..) {
-            old.player.stop();
-        }
-        if let Some(cur) = &self.cur {
-            cur.player.pause();
-            cur.gain.fade_to(1.0, 0.0, 0.0);
-            let _ = ev.send(AudioEv::Paused(true));
-        }
-        let _ = ev.send(AudioEv::SleepDone { ended: self.cur.is_none() });
-    }
-
-    /// Something new is played: a sleep fade under way is over.
-    fn cancel_sleep_fade(&mut self) {
-        self.sleep_fade = None;
     }
 
     /// The player volume for a song: the user's volume, and its normalization if that is on.
@@ -476,24 +422,16 @@ impl Engine {
             !done
         });
 
-        self.tick_sleep(ev);
-
         let Some(cur) = &self.cur else { return };
         if cur.player.is_paused() {
             return;
         }
         let pos = cur.position();
         let ended = cur.player.empty();
-        if ended && self.sleep_fade.is_some() {
-            // the song ended while the sleep timer faded it out: stop here
-            self.cur = None;
-            self.finish_sleep(ev);
-            return;
-        }
         let plan = self
             .next
             .as_ref()
-            .filter(|n| n.bytes.is_some() && self.sleep_fade.is_none())
+            .filter(|n| n.bytes.is_some())
             .map(|_| transition::plan(self.transition, cur.duration));
 
         if let Some(plan) = plan {
@@ -578,7 +516,6 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Sender<AudioEv>) {
             start_at,
             loudness,
         } => {
-            engine.cancel_sleep_fade();
             engine.load(url, track, quality, play, start_at, loudness)
         }
         AudioCmd::Preload { url, track, quality, loudness } => engine.preload(url, track, quality, loudness),
@@ -586,22 +523,10 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Sender<AudioEv>) {
             engine.normalize = on;
             engine.apply_volume();
         }
-        AudioCmd::SleepAt(at) => {
-            engine.sleep_at = at;
-            if at.is_none() && engine.sleep_fade.is_some() {
-                // switched off during the fade: back to full level
-                engine.sleep_fade = None;
-                if let Some(cur) = &engine.cur {
-                    cur.gain.fade_to(1.0, 1.0, 0.0);
-                }
-            }
-        }
         AudioCmd::ClearPreload => engine.next = None,
         AudioCmd::SetTransition(t) => {
             engine.transition = t;
         }
-        AudioCmd::Pause if engine.sleep_fade.is_some() => engine.finish_sleep(ev),
-        AudioCmd::Toggle if engine.sleep_fade.is_some() => engine.finish_sleep(ev),
         AudioCmd::Pause => {
             if engine.cur.is_some() {
                 for player in engine.players() {
@@ -624,7 +549,6 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Sender<AudioEv>) {
             }
         }
         AudioCmd::Halt => {
-            engine.cancel_sleep_fade();
             engine.next = None;
             engine.loading = None;
             engine.stop_all();
