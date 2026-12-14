@@ -38,7 +38,3 @@ echo "Installed to $BIN_DIR/oxytide"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) echo "Note: $BIN_DIR is not in your PATH." ;; esac
 echo "Run 'oxytide' or start it from your application menu."
 
-# the launcher entry and icon of the version that was still called "tidalfast" would show up twice
-if grep -q "Name=tidalfast" "$DATA_DIR/applications/tidalfast.desktop" 2>/dev/null; then
-    rm -f "$DATA_DIR/applications/tidalfast.desktop" "$DATA_DIR/icons/hicolor/256x256/apps/tidalfast.png"
-fi

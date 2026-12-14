@@ -22,7 +22,6 @@ mod kwin;
 mod link;
 mod markdown;
 mod login;
-mod migrate;
 mod lyrics;
 mod model;
 mod nav;
@@ -46,16 +45,8 @@ fn main() -> eframe::Result<()> {
     if let Some(ms) = args.iter().position(|a| a == "--delay-start").and_then(|i| args.get(i + 1)?.parse::<u64>().ok()) {
         std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
     }
-    // the program was called "tidalfast" before: take over the old settings and cache (first start only).
-    // After the wait above, so a running old copy has saved its last settings.
-    migrate::run();
     // only now: until the old process has quit, Windows keeps its file (`.old`) locked
     update::clean_up();
-    // a copy still called tidalfast….exe becomes Oxytide.exe and starts again from there
-    #[cfg(windows)]
-    if desktop::windows::rename_old_exe() {
-        return Ok(());
-    }
 
     // `oxytide --register`: add the menu entry and icon (and take over the old settings), then quit.
     // Handy after copying the program somewhere by hand.
@@ -84,7 +75,6 @@ fn main() -> eframe::Result<()> {
             desktop::set_link_handler(handler);
             #[cfg(windows)]
             {
-                desktop::windows::remove_old_copies();
                 desktop::windows::ensure_start_menu_entry();
             }
         });
