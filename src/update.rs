@@ -5,7 +5,7 @@
 //! and replaces the running program. Windows can't overwrite a running exe,
 //! but it can rename it, so the old file is moved aside first.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -82,11 +82,30 @@ impl Updater {
     }
 }
 
+/// The only hosts updates come from (GitHub's API, its release pages and their file storage).
+const HOSTS: [&str; 4] = ["api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
+
+fn from_github(url: &reqwest::Url) -> bool {
+    url.scheme() == "https" && url.host_str().is_some_and(|h| HOSTS.contains(&h))
+}
+
 fn client() -> Result<reqwest::blocking::Client> {
+    // HTTPS only, at most three redirects, and each of them to GitHub
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 {
+            attempt.error("too many redirects")
+        } else if from_github(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect away from GitHub")
+        }
+    });
     Ok(reqwest::blocking::Client::builder()
-        .user_agent(format!("oxytide/{VERSION}"))
+        .user_agent(crate::http::USER_AGENT)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(600))
+        .https_only(true)
+        .redirect(policy)
         .build()?)
 }
 
@@ -101,7 +120,8 @@ fn latest() -> Result<Option<Release>> {
     if !resp.status().is_success() {
         bail!("GitHub answered with {}", resp.status());
     }
-    parse_release(&resp.json::<Value>()?)
+    let body = crate::http::body_blocking(resp, crate::http::MAX_API)?;
+    parse_release(&serde_json::from_slice::<Value>(&body).context("GitHub's answer is not JSON")?)
 }
 
 fn parse_release(v: &Value) -> Result<Option<Release>> {
@@ -191,10 +211,13 @@ pub fn supported() -> bool {
 }
 
 fn download(asset: &Asset, progress: impl Fn(f32)) -> Result<Vec<u8>> {
-    // only ever fetch from GitHub
-    if !(asset.url.starts_with("https://github.com/") || asset.url.starts_with("https://objects.githubusercontent.com/")) {
+    // only ever fetch from GitHub, and only what can be checked
+    if !reqwest::Url::parse(&asset.url).is_ok_and(|u| from_github(&u)) {
         bail!("Unexpected download address");
     }
+    let Some(expected) = asset.sha256.as_deref().filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())) else {
+        bail!("GitHub gives no checksum for this download; install the update by hand");
+    };
     let mut resp = client()?.get(&asset.url).send().context("Download failed")?;
     if !resp.status().is_success() {
         bail!("Download failed ({})", resp.status());
@@ -226,11 +249,9 @@ fn download(asset: &Asset, progress: impl Fn(f32)) -> Result<Vec<u8>> {
     if asset.size > 0 && bytes.len() as u64 != asset.size {
         bail!("The download is incomplete");
     }
-    if let Some(expected) = &asset.sha256 {
-        let actual = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
-        if &actual != expected {
-            bail!("The download is corrupt (checksum mismatch)");
-        }
+    let actual = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if actual != expected {
+        bail!("The download is corrupt (checksum mismatch)");
     }
     Ok(bytes)
 }
@@ -244,7 +265,14 @@ fn replace_running(bytes: &[u8]) -> Result<()> {
     let target = target_path()?;
     let dir = target.parent().ok_or_else(|| anyhow!("no folder"))?;
     let tmp = dir.join(".oxytide-update.tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("Could not write to {}", dir.display()))?;
+    // a fresh file, never one that is already there (or a link someone put in its place)
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .with_context(|| format!("Could not write to {}", dir.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -335,5 +363,20 @@ mod tests {
         }
         let old = serde_json::json!({ "tag_name": "v0.0.1", "assets": [] });
         assert!(parse_release(&old).unwrap().is_none());
+    }
+
+    #[test]
+    fn downloads_only_checked_files_from_github() {
+        let asset = |url: &str, sha: Option<&str>| Asset { url: url.into(), size: 5, sha256: sha.map(str::to_string) };
+        let no_sum = download(&asset("https://github.com/x/y/a", None), |_| {}).unwrap_err();
+        assert!(format!("{no_sum:#}").contains("checksum"));
+        let bad_sum = download(&asset("https://github.com/x/y/a", Some("abcd")), |_| {}).unwrap_err();
+        assert!(format!("{bad_sum:#}").contains("checksum"));
+        let elsewhere = download(&asset("https://evil.example/a", Some(&"0".repeat(64))), |_| {}).unwrap_err();
+        assert!(format!("{elsewhere:#}").contains("address"));
+        let plain = download(&asset("http://github.com/x/y/a", Some(&"0".repeat(64))), |_| {}).unwrap_err();
+        assert!(format!("{plain:#}").contains("address"));
+        assert!(from_github(&reqwest::Url::parse("https://objects.githubusercontent.com/x").unwrap()));
+        assert!(!from_github(&reqwest::Url::parse("https://github.com.evil.example/x").unwrap()));
     }
 }

@@ -16,6 +16,7 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, MixerDeviceSink, Player, Source};
 
 use crate::eq::{EqShared, EqSource};
+use crate::manifest::Source as StreamSource;
 use crate::model::Track;
 use crate::transition::{self, Fader, GainCtl, Plan, Transition};
 
@@ -46,7 +47,7 @@ impl Loudness {
 pub enum AudioCmd {
     /// Play a track now (replaces whatever is playing).
     Load {
-        url: String,
+        source: StreamSource,
         track: Box<Track>,
         play: bool,
         quality: String,
@@ -56,7 +57,7 @@ pub enum AudioCmd {
     },
     /// Get the next track ready; the engine switches to it on its own.
     Preload {
-        url: String,
+        source: StreamSource,
         track: Box<Track>,
         quality: String,
         loudness: Option<Loudness>,
@@ -289,24 +290,24 @@ impl Engine {
     /// Start playing `track` as soon as its audio has downloaded. The
     /// download runs in the background, so the engine stays responsive and
     /// a newer `Load` simply replaces this one.
-    fn load(&mut self, url: String, track: Box<Track>, quality: String, play: bool, start_at: f64, loudness: Option<Loudness>) {
+    fn load(&mut self, source: StreamSource, track: Box<Track>, quality: String, play: bool, start_at: f64, loudness: Option<Loudness>) {
         self.stop_all();
         self.next = None;
         let id = self.new_id();
         self.loading = Some(id);
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
-            let result = download(&url).map_err(|e| format!("{e:#}"));
+            let result = download(&source).map_err(|e| crate::http::describe(&e));
             let _ = tx.send(Job::Loaded { id, result, track, quality, play, start_at, loudness });
         });
     }
 
-    fn preload(&mut self, url: String, track: Box<Track>, quality: String, loudness: Option<Loudness>) {
+    fn preload(&mut self, source: StreamSource, track: Box<Track>, quality: String, loudness: Option<Loudness>) {
         let id = self.new_id();
         self.next = Some(Pending { id, track, quality, bytes: None, loudness });
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
-            let result = download(&url).map_err(|e| format!("{e:#}"));
+            let result = download(&source).map_err(|e| crate::http::describe(&e));
             let _ = tx.send(Job::Downloaded { id, result });
         });
     }
@@ -509,16 +510,16 @@ fn audio_thread(
 fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Sender<AudioEv>) {
     match cmd {
         AudioCmd::Load {
-            url,
+            source,
             track,
             play,
             quality,
             start_at,
             loudness,
         } => {
-            engine.load(url, track, quality, play, start_at, loudness)
+            engine.load(source, track, quality, play, start_at, loudness)
         }
-        AudioCmd::Preload { url, track, quality, loudness } => engine.preload(url, track, quality, loudness),
+        AudioCmd::Preload { source, track, quality, loudness } => engine.preload(source, track, quality, loudness),
         AudioCmd::SetNormalize(on) => {
             engine.normalize = on;
             engine.apply_volume();
@@ -691,20 +692,41 @@ fn open_device(name: &str) -> Result<MixerDeviceSink> {
         .context("starting output stream")
 }
 
-fn download(url: &str) -> Result<Vec<u8>> {
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("oxytide/0.1")
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(180))
-        .build()?;
+/// The most a track may take (a 24-bit/192 kHz album side is about 1.5 GB).
+const MAX_TRACK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// All of a track's audio; segments of a DASH stream one after the other (together one MP4).
+fn download(source: &StreamSource) -> Result<Vec<u8>> {
+    let client = crate::http::blocking(Duration::from_secs(180))?;
+    let mut bytes = Vec::new();
+    match source {
+        StreamSource::File(url) => fetch_into(&client, url, &mut bytes)?,
+        StreamSource::Segments { init, media } => {
+            fetch_into(&client, init, &mut bytes)?;
+            for url in media {
+                fetch_into(&client, url, &mut bytes)?;
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+fn fetch_into(client: &reqwest::blocking::Client, url: &str, out: &mut Vec<u8>) -> Result<()> {
+    use std::io::Read;
+    crate::manifest::check_url(url)?;
     let resp = client.get(url).send().context("fetching audio stream")?;
     if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Stream download failed ({})",
-            resp.status()
-        ));
+        return Err(anyhow!("Stream download failed ({})", resp.status()));
     }
-    Ok(resp.bytes().context("reading audio data")?.to_vec())
+    let room = MAX_TRACK_BYTES.saturating_sub(out.len() as u64);
+    if resp.content_length().is_some_and(|n| n > room) {
+        return Err(anyhow!("the stream is too large"));
+    }
+    resp.take(room + 1).read_to_end(out).context("reading audio data")?;
+    if out.len() as u64 > MAX_TRACK_BYTES {
+        return Err(anyhow!("the stream is too large"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

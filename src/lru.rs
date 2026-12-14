@@ -123,8 +123,9 @@ mod tests {
         }
         lru.next_frame();
         lru.next_frame();
-        // "a" is read again: "b" is now the oldest
+        // "a" and "c" are read again: "b" is now the oldest
         assert_eq!(lru.get("a"), Some(&0));
+        assert_eq!(lru.get("c"), Some(&2));
         lru.next_frame();
         lru.next_frame();
         assert_eq!(lru.insert("d".into(), 3, 1), vec!["b".to_string()]);

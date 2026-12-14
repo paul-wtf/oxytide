@@ -1,6 +1,6 @@
 //! TIDAL API client.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
@@ -120,8 +120,6 @@ pub struct TidalClient {
     refreshing: Arc<tokio::sync::Mutex<()>>,
     pub user_id: Option<u64>,
     pub country_code: String,
-    /// Whether to try hi-res streams (cleared once they turn out unreadable).
-    hires: Arc<AtomicBool>,
     /// Index into `QUALITIES` of the best quality to ask for.
     max_quality: Arc<AtomicUsize>,
     on_tokens: Option<TokenSink>,
@@ -129,19 +127,13 @@ pub struct TidalClient {
 
 impl TidalClient {
     pub fn new(country_code: String) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("oxytide/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .context("building HTTP client")?;
+        let http = crate::http::client(Duration::from_secs(60))?;
         Ok(Self {
             http,
             auth: Arc::default(),
             refreshing: Arc::default(),
             user_id: None,
             country_code,
-            hires: Arc::new(AtomicBool::new(true)),
             max_quality: Arc::new(AtomicUsize::new(0)),
             on_tokens: None,
         })
@@ -217,7 +209,7 @@ impl TidalClient {
             .send()
             .await?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
         if !status.is_success() {
             return Err(anyhow!("device_authorization failed ({status}): {}", truncate(&body, 200)));
         }
@@ -239,7 +231,7 @@ impl TidalClient {
             .send()
             .await?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
 
         if status.as_u16() == 400 {
             if body.contains("authorization_pending") {
@@ -288,7 +280,7 @@ impl TidalClient {
             .send()
             .await?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
         if !status.is_success() {
             // the refresh token itself was refused: only a new sign-in helps
             if status == reqwest::StatusCode::UNAUTHORIZED
@@ -338,7 +330,7 @@ impl TidalClient {
             let resp = req.send().await?;
             let status = resp.status();
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                let body = resp.text().await.unwrap_or_default();
+                let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
                 if is_playbackinfo_sub_status(&body) {
                     return Err(anyhow!("HTTP {status} for {url}: {}", truncate(&body, 200)));
                 }
@@ -349,7 +341,7 @@ impl TidalClient {
                 }
                 return Err(anyhow!("HTTP {status} for {url}: {}", truncate(&body, 200)));
             }
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
             if !status.is_success() {
                 return Err(anyhow!("HTTP {status} for {url}: {}", truncate(&body, 200)));
             }
@@ -380,7 +372,7 @@ impl TidalClient {
             }
             let resp = req.send().await?;
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
             if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed && self.has_refresh_token() {
                 refreshed = true;
                 self.renew(&token).await?;
@@ -476,7 +468,7 @@ impl TidalClient {
             }
             let resp = req.send().await?;
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
             if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed && self.has_refresh_token() {
                 refreshed = true;
                 self.renew(&token).await?;
@@ -1099,15 +1091,9 @@ impl TidalClient {
         let max = self.max_quality.load(Ordering::Relaxed).min(QUALITIES.len() - 1);
         let order = QUALITIES[max..].iter().chain(QUALITIES[..max].iter().rev());
         for &quality in order {
-            if quality == "HI_RES_LOSSLESS" && !self.hires.load(Ordering::Relaxed) {
-                continue;
-            }
             match self.stream_info_at(track_id, quality).await {
                 Ok(info) => return Ok(info),
                 Err(e) => {
-                    if quality == "HI_RES_LOSSLESS" && format!("{e:#}").contains("unsupported stream format") {
-                        self.hires.store(false, Ordering::Relaxed);
-                    }
                     if is_session_expired(&e) {
                         return Err(e);
                     }
@@ -1141,34 +1127,19 @@ impl TidalClient {
             .get("manifest")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("no manifest in playback info"))?;
+        if manifest_b64.len() > crate::manifest::MAX_MPD.div_ceil(3) * 4 {
+            return Err(anyhow!("stream manifest too large"));
+        }
         let raw = base64::engine::general_purpose::STANDARD
             .decode(manifest_b64)
             .context("decoding manifest")?;
         let manifest = String::from_utf8(raw).context("manifest is not UTF-8")?;
-
-        let (url, codec) = if mime.contains("bts") || manifest.trim_start().starts_with('{') {
-            let parsed: Value = serde_json::from_str(&manifest).context("parsing BTS manifest")?;
-            let url = parsed
-                .get("urls")
-                .and_then(Value::as_array)
-                .and_then(|u| u.first())
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("no URL in stream manifest"))?
-                .to_string();
-            let codec = parsed
-                .get("codecs")
-                .and_then(Value::as_str)
-                .map(|c| c.to_uppercase());
-            (url, codec)
-        } else {
-            return Err(anyhow!(
-                "unsupported stream format ({mime})"
-            ));
-        };
+        let parsed = crate::manifest::parse(mime, &manifest)?;
+        log::debug!("stream of {track_id} in {quality}: {} ({})", parsed.source.host(), mime);
 
         Ok(StreamInfo {
-            url,
-            codec,
+            source: parsed.source,
+            codec: parsed.codec,
             audio_quality: value
                 .get("audioQuality")
                 .and_then(Value::as_str)
@@ -1383,6 +1354,47 @@ mod live {
 
     /// Which artist pages show the same release more than once?
     /// `cargo test live_artist_dupes -- --ignored --nocapture`.
+    /// `cargo test live_hires -- --ignored --nocapture`: finds a hi-res track among the favourites,
+    /// fetches its DASH stream's first segments and decodes them. Prints no addresses or tokens.
+    #[test]
+    #[ignore]
+    fn live_hires_dash() {
+        let cfg = crate::config::Settings::load();
+        let tokens = Tokens {
+            access_token: cfg.access_token.clone(),
+            refresh_token: cfg.refresh_token.clone(),
+            expires_in: 0,
+            token_type: "Bearer".into(),
+            user_id: cfg.user_id,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut c = TidalClient::new(cfg.country_code.clone()).unwrap();
+            c.set_tokens(&tokens);
+            let favs = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap();
+            for track in favs.iter().take(25) {
+                let Ok(info) = c.stream_info_at(track.id, "HI_RES_LOSSLESS").await else { continue };
+                println!("{}: {:?} codec {:?} {:?} bit {:?} Hz", track.id, info.audio_quality, info.codec, info.bit_depth, info.sample_rate);
+                let crate::manifest::Source::Segments { init, media } = &info.source else { continue };
+                println!("  DASH: {} segments", media.len());
+                let http = c.http();
+                let mut bytes = http.get(init).send().await.unwrap().bytes().await.unwrap().to_vec();
+                for url in media.iter().take(3) {
+                    bytes.extend(http.get(url).send().await.unwrap().bytes().await.unwrap());
+                }
+                println!("  fetched {} bytes", bytes.len());
+                let decoder = rodio::Decoder::new(std::io::Cursor::new(bytes)).unwrap();
+                use rodio::Source as _;
+                let (rate, channels) = (decoder.sample_rate(), decoder.channels());
+                let samples = decoder.take(200_000).count();
+                println!("  decoded {samples} samples at {rate} Hz, {channels} channels");
+                assert!(samples > 100_000);
+                return;
+            }
+            panic!("no hi-res DASH track among the first 25 favourites");
+        });
+    }
+
     #[test]
     #[ignore]
     fn live_artist_dupes() {

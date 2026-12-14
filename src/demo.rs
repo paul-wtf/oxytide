@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 
 use image::RgbaImage;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver as CmdReceiver;
 
 use crate::config::Settings;
 use crate::model::{Album, Artist, ArtistPage, CreditGroup, Lyrics, Playlist, PlaylistCreator, SearchResults, Track};
@@ -327,7 +327,7 @@ fn credits() -> Vec<CreditGroup> {
 
 // ------------------------------------------------------------------- worker
 
-pub async fn worker(mut rx: UnboundedReceiver<Cmd>, ev: Sender<Ev>) {
+pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
     while let Some(cmd) = rx.recv().await {
         match cmd {
             Cmd::LoadUser => {

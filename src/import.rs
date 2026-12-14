@@ -58,7 +58,7 @@ pub async fn fetch_embed(http: &reqwest::Client, kind: &str, id: &str) -> Result
             last = anyhow!("Spotify answered with {status}");
             continue;
         }
-        let html = match response.text().await {
+        let html = match crate::http::text(response, crate::http::MAX_PAGE).await {
             Ok(t) => t,
             Err(e) => {
                 last = anyhow!("Could not read Spotify's answer ({e})");

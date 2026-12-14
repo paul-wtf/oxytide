@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc::{self as tmpsc, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self as tmpsc, Receiver as CmdReceiver, Sender as CmdSender};
+use tokio::sync::Semaphore;
 
 use crate::link::{self, Kind, Link, Service};
 use crate::model::{Album, ImportTrack, ArtistPage, CreditGroup, Lyrics, Playlist, SearchResults, StreamInfo, Track};
@@ -209,15 +210,22 @@ pub enum Ev {
     Error(String),
 }
 
+/// Commands waiting for the network worker at most; more means it is stuck, and the UI must not
+/// pile up work behind it.
+const QUEUED_COMMANDS: usize = 512;
+/// Reads (stream addresses, pages, search) and cover downloads running at the same time.
+const PARALLEL_READS: usize = 8;
+const PARALLEL_IMAGES: usize = 6;
+
 pub struct Net {
-    tx: UnboundedSender<Cmd>,
+    tx: CmdSender<Cmd>,
     rx: Receiver<Ev>,
     _rt: Runtime,
 }
 
 impl Net {
     pub fn spawn(country_code: String, tokens: Tokens) -> anyhow::Result<Self> {
-        let (cmd_tx, cmd_rx) = tmpsc::unbounded_channel::<Cmd>();
+        let (cmd_tx, cmd_rx) = tmpsc::channel::<Cmd>(QUEUED_COMMANDS);
         let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
 
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -249,7 +257,12 @@ impl Net {
     }
 
     pub fn send(&self, cmd: Cmd) {
-        let _ = self.tx.send(cmd);
+        if let Err(e) = self.tx.try_send(cmd) {
+            log::warn!("network worker busy, request dropped: {}", match e {
+                tmpsc::error::TrySendError::Full(_) => "queue full",
+                tmpsc::error::TrySendError::Closed(_) => "worker gone",
+            });
+        }
     }
 
     pub fn try_recv(&self) -> Option<Ev> {
@@ -259,11 +272,20 @@ impl Net {
 
 async fn worker(
     mut client: TidalClient,
-    mut rx: UnboundedReceiver<Cmd>,
-    tx: UnboundedSender<Cmd>,
+    mut rx: CmdReceiver<Cmd>,
+    tx: CmdSender<Cmd>,
     ev: Sender<Ev>,
 ) {
     let mut import_job = 0u64;
+    let reads = Arc::new(Semaphore::new(PARALLEL_READS));
+    let images = Arc::new(Semaphore::new(PARALLEL_IMAGES));
+    // the worker is the only reader of its queue: it must never wait for room in it
+    let requeue = |cmd: Cmd| {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(cmd).await;
+        });
+    };
     while let Some(cmd) = rx.recv().await {
         // Reads that only fetch something run side by side on a copy of the client (it shares
         // the sign-in), so starting a song never waits for a slow artist page or an import.
@@ -277,8 +299,11 @@ async fn worker(
             | Cmd::AlbumInfo { .. }
             | Cmd::ArtistPicture { .. }
             | Cmd::Search(_) => {
-                let (client, ev) = (client.clone(), ev.clone());
-                tokio::spawn(read_only(client, cmd, ev));
+                let (client, ev, reads) = (client.clone(), ev.clone(), reads.clone());
+                tokio::spawn(async move {
+                    let Ok(_turn) = reads.acquire_owned().await else { return };
+                    read_only(client, cmd, ev).await;
+                });
                 continue;
             }
             other => other,
@@ -376,7 +401,7 @@ async fn worker(
                             cover: embed.cover,
                             tracks: embed.tracks,
                         });
-                        let _ = tx.send(Cmd::ImportStep { job, tracks, index: 0 });
+                        requeue(Cmd::ImportStep { job, tracks, index: 0 });
                     }
                     Err(e) => send_error(&ev, e),
                 }
@@ -395,7 +420,7 @@ async fn worker(
                     track: found.map(|f| Box::new(f.0)),
                     sure,
                 });
-                let _ = tx.send(Cmd::ImportStep { job, tracks, index: index + 1 });
+                requeue(Cmd::ImportStep { job, tracks, index: index + 1 });
             }
             Cmd::ImportCreate { title, track_ids } => {
                 let count = track_ids.len();
@@ -432,9 +457,11 @@ async fn worker(
             }
             Cmd::OpenLink { link, show } => open_link(&mut client, &ev, link, show).await,
             Cmd::Image(url) => {
-                let http = client.http();
-                let ev = ev.clone();
-                tokio::spawn(async move { fetch_image(http, url, ev).await });
+                let (http, ev, images) = (client.http(), ev.clone(), images.clone());
+                tokio::spawn(async move {
+                    let Ok(_turn) = images.acquire_owned().await else { return };
+                    fetch_image(http, url, ev).await;
+                });
             }
         }
     }
@@ -454,27 +481,27 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>) {
             Err(e) if crate::tidal::is_session_expired(&e) => {
                 let _ = ev.send(Ev::SessionExpired);
                 if !preload {
-                    let _ = ev.send(Ev::StreamFailed { track_id, message: e.to_string() });
+                    let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()) });
                 }
             }
             // the app tries again a little later
             Err(e) if preload => {
-                log::warn!("preload resolve failed: {e:#}");
+                log::warn!("preload resolve failed: {}", crate::http::describe(&e));
                 let _ = ev.send(Ev::PreloadFailed { track_id });
             }
             Err(e) => {
-                log::warn!("stream failed: {e:#}");
-                let _ = ev.send(Ev::StreamFailed { track_id, message: e.to_string() });
+                log::warn!("stream failed: {}", crate::http::describe(&e));
+                let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()) });
             }
         },
         Cmd::LoadTrackInfo { track_id } => {
             let lyrics = client.lyrics(track_id).await.unwrap_or_else(|e| {
-                log::warn!("lyrics failed: {e:#}");
+                log::warn!("lyrics failed: {}", crate::http::describe(&e));
                 Lyrics::default()
             });
             let _ = ev.send(Ev::Lyrics { track_id, lyrics });
             let groups = client.credits(track_id).await.unwrap_or_else(|e| {
-                log::warn!("credits failed: {e:#}");
+                log::warn!("credits failed: {}", crate::http::describe(&e));
                 Vec::new()
             });
             let _ = ev.send(Ev::Credits { track_id, groups });
@@ -484,7 +511,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>) {
             Ok(tracks) => {
                 let _ = ev.send(Ev::Radio { track_id, tracks });
             }
-            Err(e) => log::warn!("radio failed: {e:#}"),
+            Err(e) => log::warn!("radio failed: {}", crate::http::describe(&e)),
         },
         Cmd::AlbumInfo { id } => {
             let meta = match client.album_info(id).await {
@@ -494,7 +521,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>) {
                     kind: album.kind,
                 }),
                 Err(e) => {
-                    log::warn!("album info failed: {e:#}");
+                    log::warn!("album info failed: {}", crate::http::describe(&e));
                     None
                 }
             };
@@ -504,7 +531,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>) {
             let picture = match client.artist_info(id).await {
                 Ok(artist) => artist.picture,
                 Err(e) => {
-                    log::warn!("artist picture failed: {e:#}");
+                    log::warn!("artist picture failed: {}", crate::http::describe(&e));
                     None
                 }
             };
@@ -535,7 +562,7 @@ async fn linkhop(http: &reqwest::Client, url: &str, share: bool) -> anyhow::Resu
     if !resp.status().is_success() {
         anyhow::bail!("linkhop answered with {}", resp.status());
     }
-    Ok(resp.json().await?)
+    crate::http::json(resp, crate::http::MAX_API).await
 }
 
 /// Find the TIDAL track for a Spotify track: the most specific search first,
@@ -551,7 +578,7 @@ async fn find_on_tidal(client: &mut TidalClient, src: &ImportTrack) -> Option<(T
         let results = match results {
             Ok(r) => r,
             Err(e) => {
-                log::warn!("import search failed: {e:#}");
+                log::warn!("import search failed: {}", crate::http::describe(&e));
                 continue;
             }
         };
@@ -580,7 +607,7 @@ async fn resolve_short(http: &reqwest::Client, url: &str) -> anyhow::Result<Link
         }
     }
     // some short links answer with a page that names the target
-    let body = resp.text().await.unwrap_or_default();
+    let body = crate::http::text(resp, crate::http::MAX_PAGE).await.unwrap_or_default();
     body.split(|c: char| c == '"' || c == '\'' || c == '<' || c == '>' || c.is_whitespace())
         .filter(|w| w.contains("open.spotify.com/") || w.starts_with("spotify:"))
         .map(|w| w.replace("\\u002F", "/").replace("&amp;", "&"))
@@ -634,7 +661,7 @@ async fn open_link(client: &mut TidalClient, ev: &Sender<Ev>, link: Link, show: 
                             let _ = ev.send(Ev::Open(opened, show));
                             return;
                         }
-                        Err(e) => log::warn!("spotify fallback failed: {e:#}"),
+                        Err(e) => log::warn!("spotify fallback failed: {}", crate::http::describe(&e)),
                     }
                 }
                 let _ = ev.send(Ev::Error("This link was not found on TIDAL".into()));
@@ -700,10 +727,10 @@ async fn linkhop_get(http: &reqwest::Client, url: &str) -> anyhow::Result<serde_
         };
         let status = resp.status();
         if status.is_success() {
-            match resp.json().await {
+            match crate::http::json(resp, crate::http::MAX_API).await {
                 Ok(v) => return Ok(v),
                 Err(e) => {
-                    last = e.into();
+                    last = e;
                     continue;
                 }
             }
@@ -729,7 +756,7 @@ fn urlencode(text: &str) -> String {
 
 async fn load_artist(client: &mut TidalClient, ev: &Sender<Ev>, id: u64) {
     let artist = client.artist_info(id).await.unwrap_or_else(|e| {
-        log::warn!("artist info failed: {e:#}");
+        log::warn!("artist info failed: {}", crate::http::describe(&e));
         crate::model::Artist { id, ..Default::default() }
     });
     let mut page = ArtistPage { artist, ..Default::default() };
@@ -737,13 +764,13 @@ async fn load_artist(client: &mut TidalClient, ev: &Sender<Ev>, id: u64) {
 
     match client.collection_tracks(&format!("artist:{id}")).await {
         Ok(tracks) => page.top_tracks = tracks,
-        Err(e) => log::warn!("artist top tracks failed: {e:#}"),
+        Err(e) => log::warn!("artist top tracks failed: {}", crate::http::describe(&e)),
     }
     let _ = ev.send(Ev::Artist(Box::new(page.clone())));
 
     match client.artist_albums(id, "ALBUMS").await {
         Ok(list) => page.albums = list,
-        Err(e) => log::warn!("artist albums failed: {e:#}"),
+        Err(e) => log::warn!("artist albums failed: {}", crate::http::describe(&e)),
     }
     let _ = ev.send(Ev::Artist(Box::new(page.clone())));
 
@@ -753,13 +780,13 @@ async fn load_artist(client: &mut TidalClient, ev: &Sender<Ev>, id: u64) {
             page.singles = singles;
             page.eps = eps;
         }
-        Err(e) => log::warn!("artist EPs failed: {e:#}"),
+        Err(e) => log::warn!("artist EPs failed: {}", crate::http::describe(&e)),
     }
     let _ = ev.send(Ev::Artist(Box::new(page.clone())));
 
     match client.artist_albums(id, "COMPILATIONS").await {
         Ok(list) => page.compilations = list,
-        Err(e) => log::warn!("artist compilations failed: {e:#}"),
+        Err(e) => log::warn!("artist compilations failed: {}", crate::http::describe(&e)),
     }
     page.done = true;
     let _ = ev.send(Ev::Artist(Box::new(page)));
@@ -859,7 +886,7 @@ async fn load_home(client: &mut TidalClient, ev: &Sender<Ev>) {
             crate::cache::write("home", &sections);
             let _ = ev.send(Ev::Home(sections));
         }
-        Err(e) => log::warn!("home failed: {e:#}"),
+        Err(e) => log::warn!("home failed: {}", crate::http::describe(&e)),
     }
 }
 
@@ -948,12 +975,10 @@ async fn fetch_image(http: reqwest::Client, url: String, ev: Sender<Ev>) {
 
     // 2) network, then store
     let bytes = match http.get(&url).send().await {
-        Ok(resp) if resp.status().is_success() && resp.content_length().is_none_or(|n| n <= MAX_IMAGE_BYTES) => {
-            match resp.bytes().await {
-                Ok(b) if b.len() as u64 <= MAX_IMAGE_BYTES => b.to_vec(),
-                _ => return,
-            }
-        }
+        Ok(resp) if resp.status().is_success() => match crate::http::body(resp, crate::http::MAX_IMAGE).await {
+            Ok(b) => b,
+            Err(_) => return,
+        },
         _ => return,
     };
     if decode_and_send(&url, bytes.clone(), &ev).await {
@@ -982,10 +1007,10 @@ fn send_image(url: &str, bytes: &[u8], ev: &Sender<Ev>) -> bool {
 }
 
 fn send_error(ev: &Sender<Ev>, error: anyhow::Error) {
-    log::warn!("network error: {error:#}");
+    log::warn!("network error: {}", crate::http::describe(&error));
     if crate::tidal::is_session_expired(&error) {
         let _ = ev.send(Ev::SessionExpired);
         return;
     }
-    let _ = ev.send(Ev::Error(error.to_string()));
+    let _ = ev.send(Ev::Error(crate::http::redact(&error.to_string())));
 }

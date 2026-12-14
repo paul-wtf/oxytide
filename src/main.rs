@@ -16,6 +16,7 @@ mod discord;
 mod egl;
 mod eq;
 mod fsx;
+mod http;
 mod import;
 mod ipc;
 #[cfg(target_os = "linux")]
@@ -24,6 +25,7 @@ mod link;
 mod markdown;
 mod login;
 mod lyrics;
+mod manifest;
 mod lru;
 mod model;
 mod nav;

@@ -41,7 +41,7 @@ impl Player {
             .name("oxytide-cover-video".into())
             .spawn(move || {
                 if let Err(e) = run(&url, &thread_shared, &ctx) {
-                    log::info!("animated cover not played: {e}");
+                    log::info!("animated cover not played: {}", crate::http::redact(&e.to_string()));
                 }
             })
             .ok();
@@ -225,16 +225,13 @@ fn run(url: &str, shared: &Shared, ctx: &eframe::egui::Context) -> Result<(), St
         // a local file (screenshots, tests)
         std::fs::read(path).map_err(|e| e.to_string())?
     } else {
-        reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(25))
-            .build()
+        let resp = crate::http::blocking(Duration::from_secs(25))
             .map_err(|e| e.to_string())?
             .get(url)
             .send()
             .and_then(|r| r.error_for_status())
-            .and_then(|r| r.bytes())
-            .map_err(|e| e.to_string())?
-            .to_vec()
+            .map_err(|e| e.to_string())?;
+        crate::http::body_blocking(resp, crate::http::MAX_VIDEO).map_err(|e| e.to_string())?
     };
     if shared.stop.load(Ordering::Relaxed) {
         return Ok(());

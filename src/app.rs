@@ -715,7 +715,7 @@ impl App {
                             if let Some(track) = self.queue.get(idx).cloned() {
                                 self.audio.send(AudioCmd::Preload {
                                     loudness: crate::audio::Loudness::from_stream(&info),
-                                    url: info.url,
+                                    source: info.source,
                                     track: Box::new(track),
                                     quality: info.audio_quality.unwrap_or_default(),
                                 });
@@ -730,7 +730,7 @@ impl App {
                         let quality = info.audio_quality.clone().unwrap_or_default();
                         self.audio.send(AudioCmd::Load {
                             loudness: crate::audio::Loudness::from_stream(&info),
-                            url: info.url,
+                            source: info.source,
                             track: Box::new(track.clone()),
                             play: self.autoplay,
                             quality: quality.clone(),
@@ -6343,21 +6343,58 @@ fn ellipsize(text: &str, max: usize) -> String {
     }
 }
 
+/// May `target` be handed to the desktop to open? Web pages, and folders of our own (the themes
+/// folder); never other schemes (`file:`, `javascript:`, custom handlers) that a link in release
+/// notes or a theme could name.
+fn openable(target: &str) -> bool {
+    if let Ok(url) = reqwest::Url::parse(target) {
+        if matches!(url.scheme(), "https" | "http") && url.host_str().is_some_and(|h| !h.is_empty()) {
+            return true;
+        }
+    }
+    let path = std::path::Path::new(target);
+    path.is_absolute() && path.is_dir()
+}
+
 pub(crate) fn open_url(url: &str) {
+    if !openable(url) {
+        log::warn!("not opening {url:?}: only web pages and folders are opened");
+        return;
+    }
     #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    let child = std::process::Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
+    let child = std::process::Command::new("open").arg(url).spawn();
     #[cfg(target_os = "windows")]
-    {
+    let child = {
         // The URL goes straight to the shell's default browser handler: no
         // console window, and `&` in the query is not taken for a command separator.
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("rundll32")
+        std::process::Command::new("rundll32")
             .args(["url.dll,FileProtocolHandler", url])
             .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+            .spawn()
+    };
+    match child {
+        // collect the helper when it ends, so it does not linger as a zombie
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => log::warn!("could not open a link: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    #[test]
+    fn opens_only_web_pages_and_folders() {
+        assert!(super::openable("https://tidal.com/browse/track/1"));
+        assert!(super::openable("http://example.com/"));
+        assert!(super::openable(&std::env::temp_dir().to_string_lossy()));
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "smb://host/share", "tidal://x", "https://", "relative/dir", "/no/such/folder/here"] {
+            assert!(!super::openable(bad), "{bad}");
+        }
     }
 }
 

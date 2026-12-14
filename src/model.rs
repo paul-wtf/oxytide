@@ -284,22 +284,16 @@ pub struct ArtistPage {
 }
 
 /// Resolved stream information for a track.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code, reason = "codec and format are for the streaming engine to come")]
 pub struct StreamInfo {
-    pub url: String,
-    #[serde(default)]
+    pub source: crate::manifest::Source,
     pub codec: Option<String>,
-    #[serde(default)]
     pub audio_quality: Option<String>,
-    #[serde(default)]
     pub bit_depth: Option<u32>,
-    #[serde(default)]
     pub sample_rate: Option<u32>,
     /// ReplayGain of the track (dB) and its peak (1.0 = full scale), for volume normalization.
-    #[serde(default)]
     pub replay_gain: Option<f32>,
-    #[serde(default)]
     pub peak: Option<f32>,
 }
 

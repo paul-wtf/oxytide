@@ -245,15 +245,8 @@ fn handle(mut stream: TcpStream, shared: &Mutex<Shared>) -> std::io::Result<()> 
 }
 
 fn fetch_cover(url: &str) -> Option<Cover> {
-    let bytes = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .ok()?
-        .get(url)
-        .send()
-        .ok()?
-        .bytes()
-        .ok()?;
+    let resp = crate::http::blocking(Duration::from_secs(10)).ok()?.get(url).send().ok()?.error_for_status().ok()?;
+    let bytes = crate::http::body_blocking(resp, crate::http::MAX_IMAGE).ok()?;
     // a picture, not an error page
     image::guess_format(&bytes).ok()?;
     Some(Cover { bytes: bytes.to_vec() })
