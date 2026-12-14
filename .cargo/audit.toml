@@ -1,0 +1,10 @@
+# cargo audit: accepted "unmaintained" warnings (no vulnerabilities). No newer replacement exists
+# upstream; none of them parses input that comes from outside the program.
+[advisories]
+ignore = [
+    "RUSTSEC-2024-0436", # paste: a proc-macro, runs at build time only
+    "RUSTSEC-2026-0192", # ttf-parser: parses only the fonts bundled with egui
+    "RUSTSEC-2026-0370", # zvariant: zbus (MPRIS, tray) on the session bus
+    "RUSTSEC-2026-0371", # zbus_names: as zvariant
+    "RUSTSEC-2026-0372", # zvariant_derive: as zvariant
+]

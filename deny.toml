@@ -1,0 +1,25 @@
+# cargo deny check: licences, advisories, sources.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu"]
+
+[advisories]
+# The unmaintained crates cargo audit reports (paste, ttf-parser, zbus_names, zvariant*) are not
+# in the graph for the two targets above, see .cargo/audit.toml for why they are accepted.
+
+[licenses]
+allow = [
+    "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC",
+    "Unicode-3.0", "BSL-1.0", "MPL-2.0", "OFL-1.1", "Ubuntu-font-1.0", "GPL-3.0-only",
+    "CDLA-Permissive-2.0", "Unlicense",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
