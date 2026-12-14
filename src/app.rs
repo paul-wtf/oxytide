@@ -35,6 +35,7 @@ enum View {
     Playlists,
     Artist,
     Import,
+    Rewind,
 }
 
 /// One track of a Spotify playlist being imported, and its TIDAL match.
@@ -66,6 +67,7 @@ enum Loc {
     Playlist(OpenPlaylist),
     Artist(u64),
     Import(u64),
+    Rewind,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -253,6 +255,12 @@ pub struct App {
     library_downloads: bool,
     /// "Delete all downloads" was clicked once: the next click deletes them.
     confirm_clear_downloads: bool,
+    /// The listening year on show, whether it is loading, the month picked in it, and since when
+    /// it is shown (its parts appear one after the other).
+    rewind: Option<crate::model::Rewind>,
+    rewind_loading: bool,
+    rewind_month: Option<u32>,
+    rewind_since: Instant,
     /// The folder dialog for downloads, while it is open.
     download_pick: Option<std::sync::mpsc::Receiver<std::path::PathBuf>>,
     dialog: Option<Dialog>,
@@ -474,6 +482,10 @@ impl App {
             library_downloads: false,
             confirm_clear_downloads: false,
             download_pick: None,
+            rewind: None,
+            rewind_loading: false,
+            rewind_month: None,
+            rewind_since: Instant::now(),
             dialog: None,
             egui_ctx: None,
             window_wanted: true,
@@ -654,6 +666,20 @@ impl App {
                     }
                 }
                 Ev::DownloadStream { track_id, info } => self.downloads.resolved(track_id, info),
+                Ev::Rewind(rewind) => {
+                    if self.rewind.as_ref().is_none_or(|r| r.year != rewind.year) {
+                        self.rewind_since = Instant::now();
+                        self.rewind_month = None;
+                    }
+                    self.rewind = Some(*rewind);
+                    self.rewind_loading = false;
+                }
+                Ev::RewindFailed(message) => {
+                    self.rewind_loading = false;
+                    if self.view == View::Rewind && self.rewind.is_none() {
+                        self.toast(format!("Could not load your listening activity: {message}"));
+                    }
+                }
                 Ev::DeviceCode {
                     user_code,
                     uri,
@@ -1619,6 +1645,7 @@ impl App {
             View::Search => Loc::Search,
             View::Artist => self.current_artist.map(Loc::Artist).unwrap_or(Loc::Home),
             View::Import => Loc::Import(self.import_job),
+            View::Rewind => Loc::Rewind,
             View::Playlists => self
                 .open_playlist
                 .clone()
@@ -1671,6 +1698,10 @@ impl App {
             }
             Loc::Import(job) if self.import.as_ref().is_some_and(|state| state.job == job) => {
                 self.view = View::Import;
+                self.open_playlist = None;
+            }
+            Loc::Rewind => {
+                self.view = View::Rewind;
                 self.open_playlist = None;
             }
             Loc::Home | Loc::Import(_) => {
@@ -2352,6 +2383,7 @@ impl App {
         let user = self.user.as_ref().unwrap();
         let (name, country) = (user.name.clone(), user.country.clone());
         let mut open_settings = false;
+        let mut open_rewind = false;
         let mut logout = false;
         let area = egui::Area::new(egui::Id::new("profile_menu"))
             .order(egui::Order::Foreground)
@@ -2374,6 +2406,9 @@ impl App {
                         });
                         ui.add_space(4.0);
                         ui.separator();
+                        if menu_item(ui, icons::SPARKLE, "Rewind").clicked() {
+                            open_rewind = true;
+                        }
                         if menu_item(ui, icons::GEAR, "Settings").clicked() {
                             open_settings = true;
                         }
@@ -2391,6 +2426,9 @@ impl App {
         if open_settings {
             self.settings_open = true;
             self.profile_menu_open = false;
+        } else if open_rewind {
+            self.profile_menu_open = false;
+            self.open_rewind(None);
         } else if logout {
             self.profile_menu_open = false;
             self.logout();
@@ -3090,6 +3128,16 @@ impl App {
         });
         ui.add_space(6.0);
 
+        // in December and January, the year in review waits on top of Home
+        let (year, month) = today();
+        if self.user.is_some() && (month == 12 || month == 1) {
+            let year = if month == 1 { year - 1 } else { year };
+            if rewind_banner(ui, year).clicked() {
+                self.open_rewind(Some(year));
+            }
+            ui.add_space(10.0);
+        }
+
         let mine = ("Your playlists".to_string(), self.all_playlists());
         let mut sections: Vec<(String, Vec<Playlist>)> = Vec::new();
         let (mixes, rest): (Vec<_>, Vec<_>) = self
@@ -3623,6 +3671,156 @@ impl App {
                     self.toast(format!("Downloading “{}”", open.title));
                 }
             }
+        }
+    }
+
+    // ----------------------------------------------------------- view: rewind
+
+    fn open_rewind(&mut self, year: Option<i32>) {
+        if self.view != View::Rewind {
+            self.push_history();
+        }
+        self.view = View::Rewind;
+        self.open_playlist = None;
+        let wanted = year.unwrap_or_else(|| today().0);
+        if self.rewind.as_ref().is_none_or(|r| r.year != wanted) {
+            // what was loaded before shows at once, also offline
+            if let Some(cached) = crate::cache::read::<crate::model::Rewind>(&format!("rewind-{wanted}")) {
+                self.rewind = Some(cached);
+                self.rewind_month = None;
+                self.rewind_since = Instant::now();
+            }
+        }
+        self.rewind_loading = true;
+        self.net.send(Cmd::LoadRewind { year });
+    }
+
+    fn rewind_view(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if action_button(ui, icons::ARROW_LEFT, "Back", false).clicked() {
+                self.go_back();
+            }
+        });
+        ui.add_space(6.0);
+        let Some(rewind) = self.rewind.clone() else {
+            ui.horizontal(|ui| {
+                if self.rewind_loading {
+                    ui.spinner();
+                    ui.label("Loading your listening activity…");
+                } else {
+                    ui.label(RichText::new("No listening activity yet.").color(TEXT_DIM));
+                }
+            });
+            return;
+        };
+        let mut pick_year = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Your {} in music", rewind.year)).size(26.0).strong());
+            if self.rewind_loading {
+                ui.spinner();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for y in rewind.years.iter().rev() {
+                    let label = y.to_string();
+                    if pill(ui, &label, *y == rewind.year, 58.0).clicked() && *y != rewind.year {
+                        pick_year = Some(*y);
+                    }
+                }
+            });
+        });
+        if let Some(y) = pick_year {
+            self.open_rewind(Some(y));
+            return;
+        }
+        ui.add_space(14.0);
+
+        // the parts come in one after the other
+        let age = self.rewind_since.elapsed().as_secs_f32();
+        let appear = |i: f32| ((age - i * 0.25) / 0.45).clamp(0.0, 1.0);
+        if age < 3.0 {
+            ui.ctx().request_repaint();
+        }
+        let top = rewind.top_artists();
+        let total = rewind.streams();
+        let mut open_artist: Option<Artist> = None;
+        let mut want = Vec::new();
+
+        // 1. how much
+        ui.scope(|ui| {
+            ui.multiply_opacity(appear(0.0));
+            let shown = (total as f64 * f64::from(1.0 - (1.0 - (age / 1.4).min(1.0)).powi(3))).round() as u64;
+            ui.label(RichText::new(group_thousands(shown)).size(64.0).strong().color(accent()));
+            ui.label(RichText::new(format!("streams in {}", rewind.year)).size(16.0).color(TEXT_DIM));
+        });
+        ui.add_space(20.0);
+
+        // 2. the artist of the year
+        if let Some((artist, n)) = top.first() {
+            ui.scope(|ui| {
+                ui.multiply_opacity(appear(1.0));
+                ui.horizontal(|ui| {
+                    let url = artist.picture_url(320);
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(150.0, 150.0), egui::Sense::click());
+                    paint_cover_r(ui, &self.textures, url.as_deref(), rect, 75.0);
+                    pointer_on_hover(&resp);
+                    if resp.clicked() {
+                        open_artist = Some(artist.clone());
+                    }
+                    if let Some(u) = url {
+                        want.push(u);
+                    }
+                    ui.add_space(18.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(34.0);
+                        ui.label(RichText::new("Your top artist").size(13.0).color(TEXT_DIM));
+                        ui.label(RichText::new(&artist.name).size(30.0).strong());
+                        ui.label(RichText::new(format!("{} streams", group_thousands(*n))).size(14.0).color(accent()));
+                    });
+                });
+            });
+            ui.add_space(20.0);
+        }
+
+        // 3. the next ones
+        if top.len() > 1 {
+            ui.scope(|ui| {
+                ui.multiply_opacity(appear(2.0));
+                section_title(ui, "Top artists");
+                for (i, (artist, n)) in top.iter().take(5).enumerate() {
+                    if let Some(a) = rewind_artist_row(ui, &self.textures, i + 1, artist, *n, &mut want) {
+                        open_artist = Some(a);
+                    }
+                }
+            });
+            ui.add_space(20.0);
+        }
+
+        // 4. the months
+        ui.scope(|ui| {
+            ui.multiply_opacity(appear(3.0));
+            section_title(ui, "Month by month");
+            if let Some(m) = month_bars(ui, &rewind, self.rewind_month, appear(3.0)) {
+                self.rewind_month = if self.rewind_month == Some(m) { None } else { Some(m) };
+            }
+            if let Some(month) = self.rewind_month.and_then(|m| rewind.months.iter().find(|x| x.month == m)) {
+                ui.add_space(10.0);
+                ui.label(RichText::new(format!("{} · {} streams", month.title, group_thousands(month.streams))).size(15.0).strong());
+                for (i, (artist, n)) in month.artists.iter().take(10).enumerate() {
+                    if let Some(a) = rewind_artist_row(ui, &self.textures, i + 1, artist, *n, &mut want) {
+                        open_artist = Some(a);
+                    }
+                }
+            }
+        });
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new("Counted by TIDAL (My Activity). TIDAL does not give apps your top songs, genres or minutes, so they are not shown here.")
+                .size(12.0)
+                .color(TEXT_DIM),
+        );
+        self.request_all(want);
+        if let Some(artist) = open_artist {
+            self.open_artist(artist.id, Some(artist));
         }
     }
 
@@ -5006,7 +5204,7 @@ impl App {
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Use at most").size(12.5).color(TEXT_DIM));
-            changed |= ui.add(egui::Slider::new(&mut self.cfg.download_limit_gb, 0.0..=1000.0).logarithmic(true).integer().suffix(" GB").custom_formatter(|v, _| if v < 0.5 { "no limit".into() } else { format!("{v:.0}") })).changed();
+            changed |= ui.add(egui::Slider::new(&mut self.cfg.download_limit_gb, 0.0..=1000.0).logarithmic(true).integer().custom_formatter(|v, _| if v < 0.5 { "no limit".into() } else { format!("{v:.0} GB") }).custom_parser(|t| t.trim().trim_end_matches("GB").trim().parse().ok().or_else(|| t.contains("no").then_some(0.0)))).changed();
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Always leave free").size(12.5).color(TEXT_DIM));
@@ -5164,7 +5362,8 @@ impl App {
             return;
         }
         egui::Area::new(egui::Id::new("offline_pill"))
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 12.0))
+            // in the top bar, left of the settings button
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-(ui::GAP + 58.0), 21.0))
             .interactable(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -5517,6 +5716,7 @@ impl eframe::App for App {
                                 View::Playlists => self.playlists_view(ui),
                                 View::Artist => self.artist_view(ui),
                                 View::Import => self.import_view(ui),
+                                View::Rewind => self.rewind_view(ui),
                             });
                             ui.add_space(8.0);
                         });
@@ -5717,6 +5917,104 @@ struct TrackCtx<'a> {
 }
 
 /// The right-click menu of a track (list rows and the player).
+/// Today's year and month (UTC), without a date library.
+fn today() -> (i32, u32) {
+    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
+    civil_from_days(i64::try_from(days).unwrap_or(0))
+}
+
+/// Year and month of a day counted from 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(z: i64) -> (i32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (i32::try_from(year).unwrap_or(1970), u32::try_from(month).unwrap_or(1))
+}
+
+/// `1234567` as `1,234,567`.
+fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The card on Home that leads to the year in review.
+fn rewind_banner(ui: &mut egui::Ui, year: i32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 84.0), egui::Sense::click());
+    pointer_on_hover(&resp);
+    let p = ui.painter();
+    let fill = ui::with_alpha(accent(), if resp.hovered() { 70 } else { 46 });
+    p.rect_filled(rect, 16.0, fill);
+    p.rect_stroke(rect, 16.0, egui::Stroke::new(1.0_f32, ui::with_alpha(accent(), 120)), egui::StrokeKind::Inside);
+    ui::paint_icon(p, egui::pos2(rect.left() + 38.0, rect.center().y), icons::SPARKLE, 30.0, accent(), ui::fill_family());
+    p.text(egui::pos2(rect.left() + 72.0, rect.center().y - 11.0), egui::Align2::LEFT_CENTER, format!("Your {year} in music"), egui::FontId::proportional(20.0), ui::TEXT);
+    p.text(egui::pos2(rect.left() + 72.0, rect.center().y + 14.0), egui::Align2::LEFT_CENTER, "Your top artists and months of the year", egui::FontId::proportional(13.0), TEXT_DIM);
+    ui::paint_icon(p, egui::pos2(rect.right() - 30.0, rect.center().y), icons::CARET_RIGHT, 18.0, TEXT_DIM, egui::FontFamily::Proportional);
+    resp
+}
+
+/// One artist of a Rewind list; returns it when clicked.
+fn rewind_artist_row(ui: &mut egui::Ui, textures: &Textures, rank: usize, artist: &Artist, streams: u64, want: &mut Vec<String>) -> Option<Artist> {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(560.0), 50.0), egui::Sense::click());
+    pointer_on_hover(&resp);
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 10.0, CARD);
+    }
+    let mid = rect.center().y;
+    p.text(egui::pos2(rect.left() + 20.0, mid), egui::Align2::CENTER_CENTER, rank.to_string(), egui::FontId::proportional(14.0), TEXT_DIM);
+    let url = artist.picture_url(160);
+    paint_cover_r(ui, textures, url.as_deref(), egui::Rect::from_center_size(egui::pos2(rect.left() + 60.0, mid), egui::vec2(38.0, 38.0)), 19.0);
+    if let Some(u) = url {
+        want.push(u);
+    }
+    p.text(egui::pos2(rect.left() + 92.0, mid), egui::Align2::LEFT_CENTER, &artist.name, egui::FontId::proportional(14.5), ui::TEXT);
+    p.text(egui::pos2(rect.right() - 14.0, mid), egui::Align2::RIGHT_CENTER, format!("{} streams", group_thousands(streams)), egui::FontId::proportional(12.5), TEXT_DIM);
+    resp.clicked().then(|| artist.clone())
+}
+
+/// The months of a year as bars; returns the month clicked.
+fn month_bars(ui: &mut egui::Ui, rewind: &crate::model::Rewind, picked: Option<u32>, grow: f32) -> Option<u32> {
+    const NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let width = ui.available_width().min(720.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 150.0), egui::Sense::hover());
+    let most = rewind.months.iter().map(|m| m.streams).max().unwrap_or(0).max(1);
+    let slot = rect.width() / 12.0;
+    let mut clicked = None;
+    for (i, name) in NAMES.iter().enumerate() {
+        let month = u32::try_from(i + 1).unwrap_or(1);
+        let streams = rewind.months.iter().find(|m| m.month == month).map_or(0, |m| m.streams);
+        let x = rect.left() + slot * (i as f32 + 0.5);
+        let full = (rect.height() - 26.0) * (streams as f32 / most as f32) * grow;
+        let bar = egui::Rect::from_min_max(egui::pos2(x - slot * 0.32, rect.bottom() - 22.0 - full.max(2.0)), egui::pos2(x + slot * 0.32, rect.bottom() - 22.0));
+        let hit = egui::Rect::from_min_max(egui::pos2(x - slot * 0.5, rect.top()), egui::pos2(x + slot * 0.5, rect.bottom()));
+        let resp = ui.interact(hit, ui.id().with(("month_bar", i)), egui::Sense::click());
+        let on = picked == Some(month) || resp.hovered();
+        let color = if streams == 0 { ui::with_alpha(TEXT_DIM, 40) } else if on { accent() } else { ui::with_alpha(accent(), 150) };
+        ui.painter().rect_filled(bar, 5.0, color);
+        ui.painter().text(egui::pos2(x, rect.bottom() - 9.0), egui::Align2::CENTER_CENTER, *name, egui::FontId::proportional(11.5), if on { ui::TEXT } else { TEXT_DIM });
+        if streams > 0 {
+            pointer_on_hover(&resp);
+            let resp = resp.on_hover_text(format!("{} streams", group_thousands(streams)));
+            if resp.clicked() {
+                clicked = Some(month);
+            }
+        }
+    }
+    clicked
+}
+
 /// What kind of collection a playlist id is, for keeping it downloaded.
 fn collection_kind(uuid: &str) -> &'static str {
     if uuid == LIKED_UUID {
@@ -6893,10 +7191,29 @@ mod debug_shot {
                 if let Some(id) = self.shot.artist {
                     self.open_artist(id, None);
                 }
+                if std::env::var_os("OXYTIDE_SHOT_REWIND").is_some() {
+                    self.open_rewind(Some(2026));
+                    self.rewind_month = Some(11);
+                }
                 if self.shot.play && !crate::demo::enabled() {
                     // pretend to play (no sound): "playing" from the last source
                     self.playing = true;
                     self.playing_from = self.cfg.last_source.clone();
+                }
+            }
+            if self.shot.prepared && std::env::var_os("OXYTIDE_SHOT_OFFLINE").is_some() {
+                // (the demo's answers would count as being online again)
+                self.offline = true;
+            }
+            if self.shot.prepared && std::env::var_os("OXYTIDE_SHOT_DOWNLOADS").is_some() && self.downloads.collections().is_empty() {
+                // the open playlist kept for offline (once its songs are there): some songs saved,
+                // two loading, the rest waiting
+                if let Some(open) = self.open_playlist.clone().filter(|o| !o.tracks.is_empty()) {
+                    let kind = super::collection_kind(&open.uuid);
+                    self.downloads.demo(&open.tracks[..open.tracks.len().min(5)], &[]);
+                    self.downloads.keep(crate::download::store::Collection { kind: kind.into(), id: open.uuid.clone(), title: open.title.clone(), cover: open.cover.clone(), tracks: open.tracks.clone() });
+                    let loading: Vec<(u64, f32)> = open.tracks.iter().skip(5).take(2).zip([0.62, 0.18]).map(|(t, f)| (t.id, f)).collect();
+                    self.downloads.demo(&[], &loading);
                 }
             }
             if crate::demo::enabled() && self.shot.play && !self.shot.started_play && started.elapsed() > Duration::from_secs(3) {
@@ -7108,5 +7425,20 @@ mod tests {
             .collect();
         assert!(picks.iter().all(|&i| i < 10));
         assert!(picks.len() > 3, "{picks:?}");
+    }
+}
+
+#[cfg(test)]
+mod rewind_view_tests {
+    use super::*;
+
+    #[test]
+    fn dates_and_numbers_read_right() {
+        assert_eq!(civil_from_days(0), (1970, 1));
+        assert_eq!(civil_from_days(20_436), (2025, 12));
+        assert_eq!(civil_from_days(11_016), (2000, 2));
+        assert_eq!(group_thousands(0), "0");
+        assert_eq!(group_thousands(999), "999");
+        assert_eq!(group_thousands(1_234_567), "1,234,567");
     }
 }

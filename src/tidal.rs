@@ -973,6 +973,60 @@ impl TidalClient {
 
     /// Personal mixes (Daily Discovery, New Arrivals, My Mix …) and editorial
     /// playlists, as titled sections.
+    /// TIDAL's "My Activity" for a year (the newest one with activity if `year` is `None`):
+    /// the streams and top artists of each month. TIDAL offers no yearly figures, top songs or
+    /// minutes to apps; the year is the sum of its months.
+    pub async fn rewind(&mut self, year: Option<i32>) -> Result<crate::model::Rewind> {
+        let cc = self.country_code.clone();
+        let query = [("countryCode", cc.as_str()), ("locale", "en_US"), ("deviceType", "BROWSER")];
+        let timeline = self.get_value(&format!("{API_V2_URL}/my-activity/timeline"), &query).await?;
+        let periods: Vec<(i32, u32, String)> = timeline
+            .get("timeline")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|p| {
+                        let year = i32::try_from(p.get("year")?.as_i64()?).ok()?;
+                        let month = u32::try_from(p.get("month")?.as_u64()?).ok().filter(|m| (1..=12).contains(m))?;
+                        Some((year, month, p.get("title").and_then(Value::as_str).unwrap_or_default().to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut years: Vec<i32> = periods.iter().map(|p| p.0).collect();
+        years.sort_unstable_by(|a, b| b.cmp(a));
+        years.dedup();
+        let year = year.filter(|y| years.contains(y)).or_else(|| years.first().copied()).ok_or_else(|| anyhow!("TIDAL has no listening activity for this account yet"))?;
+        let mut months = Vec::new();
+        for (y, month, title) in periods.into_iter().filter(|p| p.0 == year) {
+            let (y_s, m_s) = (y.to_string(), month.to_string());
+            let q = [("countryCode", cc.as_str()), ("locale", "en_US"), ("deviceType", "BROWSER"), ("year", y_s.as_str()), ("month", m_s.as_str())];
+            let v = match self.get_value(&format!("{API_V2_URL}/my-activity/top-artists"), &q).await {
+                Ok(v) => v,
+                Err(e) => {
+                    log::debug!("no activity for {y}-{month}: {}", crate::http::describe(&e));
+                    continue;
+                }
+            };
+            let artists = v
+                .get("artists")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|a| {
+                            let artist: crate::model::Artist = serde_json::from_value(a.get("artist")?.clone()).ok()?;
+                            Some((artist, a.get("nrOfStreams").and_then(Value::as_u64).unwrap_or(0)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let streams = v.get("totalNrOfStreams").and_then(Value::as_u64).unwrap_or(0);
+            months.push(crate::model::ActivityMonth { year: y, month, title, streams, artists });
+        }
+        months.sort_by_key(|m| m.month);
+        Ok(crate::model::Rewind { year, years, months })
+    }
+
     pub async fn home_sections(&mut self) -> Result<Vec<(String, Vec<Playlist>)>> {
         let cc = self.country_code.clone();
         let query = [("countryCode", cc.as_str()), ("deviceType", "BROWSER"), ("locale", "en_US")];
@@ -1276,6 +1330,22 @@ fn truncate(text: &str, max: usize) -> String {
 mod live_tests {
     use super::*;
 
+    /// The year of listening: `cargo test live_rewind -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_rewind() {
+        let cfg = crate::config::Settings::load();
+        let tokens = Tokens { access_token: cfg.access_token.clone(), refresh_token: cfg.refresh_token.clone(), expires_in: 0, token_type: "Bearer".into(), user_id: cfg.user_id };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut c = TidalClient::new(cfg.country_code.clone()).unwrap();
+            c.set_tokens(&tokens);
+            let r = c.rewind(None).await.unwrap();
+            println!("year {} of {:?}: {} months, {} streams, {} artists", r.year, r.years, r.months.len(), r.streams(), r.top_artists().len());
+            assert!(!r.months.is_empty() && r.top_artists().iter().all(|(a, _)| a.id != 0 && !a.name.is_empty()));
+        });
+    }
+
     /// Manual smoke test against the real API: `cargo test live -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -1475,3 +1545,4 @@ mod live {
         });
     }
 }
+

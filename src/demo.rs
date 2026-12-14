@@ -325,6 +325,24 @@ fn credits() -> Vec<CreditGroup> {
     ]
 }
 
+/// A made-up year of listening.
+fn rewind(year: i32) -> crate::model::Rewind {
+    let cat = catalog();
+    let months = (1..=12u32)
+        .map(|month| {
+            let artists: Vec<(Artist, u64)> = cat
+                .artists
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (a.clone(), ((cat.artists.len() - i) as u64 * 7 + u64::from(month * 13 + i as u32 * 5) % 23) * if year == 2026 { 2 } else { 1 }))
+                .collect();
+            let streams = artists.iter().map(|(_, n)| n).sum::<u64>() + u64::from((month * 37) % 90);
+            crate::model::ActivityMonth { year, month, title: format!("Month {month}"), streams, artists }
+        })
+        .collect();
+    crate::model::Rewind { year, years: vec![2026, 2025], months }
+}
+
 // ------------------------------------------------------------------- worker
 
 pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
@@ -378,6 +396,9 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                 let img = cover_art(&url, size);
                 let (width, height) = img.dimensions();
                 let _ = ev.send(Ev::Image { url, width: width as usize, height: height as usize, rgba: img.into_raw() });
+            }
+            Cmd::LoadRewind { year } => {
+                let _ = ev.send(Ev::Rewind(Box::new(rewind(year.unwrap_or(2026)))));
             }
             // a link opens the first demo track (with a demo stream, it plays)
             Cmd::OpenLink { show, .. } => {

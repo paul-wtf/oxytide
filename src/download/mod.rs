@@ -349,7 +349,7 @@ impl Downloads {
             for id in gone {
                 self.store.remove(id);
             }
-            self.used = self.store.size();
+            self.used = self.store.size().max(self.metas.values().map(|m| m.len).sum());
         }
         let mut seen = HashSet::new();
         self.queue = self
@@ -459,6 +459,22 @@ impl Downloads {
         for (_, cancel) in self.active.values() {
             cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Screenshots of the demo: show songs as saved or loading without downloading them.
+    #[cfg(debug_assertions)]
+    pub fn demo(&mut self, saved: &[Track], loading: &[(u64, f32)]) {
+        self.user_id.get_or_insert(1);
+        self.state.verified_at = now();
+        for t in saved {
+            let meta = Meta { track: t.clone(), user_id: 1, quality: "LOSSLESS".into(), codec: None, bit_depth: None, sample_rate: None, replay_gain: None, peak: None, len: 40 << 20, sha256: String::new(), segments: None, saved_at: 0 };
+            self.metas.insert(t.id, meta);
+        }
+        for (id, f) in loading {
+            self.active.insert(*id, (*f, Arc::new(AtomicBool::new(false))));
+        }
+        self.used += saved.len() as u64 * (40 << 20);
+        self.paused = true;
     }
 
     /// How to play a saved song: as a stream from disk.

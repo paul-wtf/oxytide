@@ -359,3 +359,65 @@ mod tests {
         assert_eq!(ids, vec![1, 5, 8, 2, 6]);
     }
 }
+
+/// One month of TIDAL's "My Activity": how much was played, and which artists most.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ActivityMonth {
+    pub year: i32,
+    pub month: u32,
+    pub title: String,
+    pub streams: u64,
+    pub artists: Vec<(Artist, u64)>,
+}
+
+/// A year of listening, put together from the months TIDAL reports.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Rewind {
+    pub year: i32,
+    /// The years TIDAL has activity for, newest first.
+    pub years: Vec<i32>,
+    /// The months of the year, oldest first.
+    pub months: Vec<ActivityMonth>,
+}
+
+impl Rewind {
+    pub fn streams(&self) -> u64 {
+        self.months.iter().map(|m| m.streams).sum()
+    }
+
+    /// The year's artists by streams, most played first.
+    pub fn top_artists(&self) -> Vec<(Artist, u64)> {
+        let mut by_id: std::collections::HashMap<u64, (Artist, u64)> = std::collections::HashMap::new();
+        for (artist, n) in self.months.iter().flat_map(|m| m.artists.iter()) {
+            let entry = by_id.entry(artist.id).or_insert_with(|| (artist.clone(), 0));
+            entry.1 += n;
+            if entry.0.picture.is_none() {
+                entry.0.picture.clone_from(&artist.picture);
+            }
+        }
+        let mut list: Vec<(Artist, u64)> = by_id.into_values().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+        list
+    }
+}
+
+#[cfg(test)]
+mod rewind_tests {
+    use super::*;
+
+    #[test]
+    fn the_year_adds_up_its_months() {
+        let a = |id: u64, name: &str| Artist { id, name: name.into(), picture: None };
+        let r = Rewind {
+            year: 2026,
+            years: vec![2026],
+            months: vec![
+                ActivityMonth { year: 2026, month: 1, title: "Jan".into(), streams: 10, artists: vec![(a(1, "A"), 6), (a(2, "B"), 4)] },
+                ActivityMonth { year: 2026, month: 2, title: "Feb".into(), streams: 20, artists: vec![(a(2, "B"), 15), (a(3, "C"), 5)] },
+            ],
+        };
+        assert_eq!(r.streams(), 30);
+        let top: Vec<(u64, u64)> = r.top_artists().iter().map(|(a, n)| (a.id, *n)).collect();
+        assert_eq!(top, [(2, 19), (1, 6), (3, 5)]);
+    }
+}

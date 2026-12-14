@@ -64,6 +64,10 @@ pub enum Cmd {
         preload: bool,
     },
     Image(String),
+    /// TIDAL's listening activity of a year (`None`: the newest).
+    LoadRewind {
+        year: Option<i32>,
+    },
     /// Look up the stream of a song to save, in `quality` or below.
     ResolveDownload {
         track_id: u64,
@@ -215,6 +219,9 @@ pub enum Ev {
     Error(String),
     /// A request failed for lack of a connection.
     Offline,
+    Rewind(Box<crate::model::Rewind>),
+    /// The listening activity could not be loaded.
+    RewindFailed(String),
     /// The stream of a song to save (or why there is none).
     DownloadStream {
         track_id: u64,
@@ -305,6 +312,7 @@ async fn worker(
         let cmd = match cmd {
             Cmd::ResolveTrack { .. }
             | Cmd::ResolveDownload { .. }
+            | Cmd::LoadRewind { .. }
             | Cmd::LoadTrackInfo { .. }
             | Cmd::LoadPlaylist { .. }
             | Cmd::LoadArtist { .. }
@@ -328,6 +336,7 @@ async fn worker(
             Cmd::LoadUser => load_user(&mut client, &ev).await,
             Cmd::ResolveTrack { .. }
             | Cmd::ResolveDownload { .. }
+            | Cmd::LoadRewind { .. }
             | Cmd::LoadTrackInfo { .. }
             | Cmd::LoadPlaylist { .. }
             | Cmd::LoadArtist { .. }
@@ -512,6 +521,19 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>) {
                     let _ = ev.send(Ev::Offline);
                 }
                 let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()) });
+            }
+        },
+        Cmd::LoadRewind { year } => match client.rewind(year).await {
+            Ok(rewind) => {
+                crate::cache::write(&format!("rewind-{}", rewind.year), &rewind);
+                let _ = ev.send(Ev::Rewind(Box::new(rewind)));
+            }
+            Err(e) => {
+                log::warn!("rewind failed: {}", crate::http::describe(&e));
+                if is_offline(&e) {
+                    let _ = ev.send(Ev::Offline);
+                }
+                let _ = ev.send(Ev::RewindFailed(crate::http::redact(&e.to_string())));
             }
         },
         Cmd::ResolveDownload { track_id, quality } => {
