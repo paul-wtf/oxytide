@@ -45,26 +45,12 @@ pub struct NowPlaying {
 #[derive(Clone)]
 struct Notifier {
     tx: Sender<SysEvent>,
-    ctx: egui::Context,
 }
 
 impl Notifier {
     fn send(&self, event: SysEvent) {
-        // a hidden window does not run the app's loop: bring it back right here
-        #[cfg(target_os = "linux")]
-        if matches!(event, SysEvent::Show | SysEvent::ToggleWindow | SysEvent::Quit) {
-            crate::kwin::wake_if_hidden();
-        }
-        if matches!(event, SysEvent::Quit) {
-            // the app closes itself as soon as its loop sees the request; should the loop not run
-            // at all (a window the desktop never draws), do not leave the process hanging
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_secs(4));
-                std::process::exit(0);
-            });
-        }
         let _ = self.tx.send(event);
-        self.ctx.request_repaint();
+        crate::wake::wake();
     }
 }
 
@@ -73,6 +59,8 @@ pub struct System {
     rx: Receiver<SysEvent>,
     hwnd: Option<*mut std::ffi::c_void>,
     media: Option<media::Media>,
+    /// The media controls are switched on (they may still wait for a window).
+    want_media: bool,
     tray: Option<tray::Tray>,
     /// Last state pushed to the desktop, to resend it after (re)enabling.
     now: Option<NowPlaying>,
@@ -81,22 +69,35 @@ pub struct System {
 }
 
 impl System {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let hwnd = window_handle(cc);
-        #[cfg(windows)]
-        if let Some(hwnd) = hwnd {
-            crate::desktop::windows::set_window_icons(hwnd);
-        }
         Self {
-            notifier: Notifier { tx, ctx: cc.egui_ctx.clone() },
+            notifier: Notifier { tx },
             rx,
-            hwnd,
+            hwnd: None,
             media: None,
+            want_media: false,
             tray: None,
             now: None,
             playback: None,
             playback_at: Instant::now(),
+        }
+    }
+
+    /// The window the desktop's media controls belong to (Windows needs one). Only the first
+    /// counts: on Windows the window lives as long as the app.
+    pub fn set_window(&mut self, cc: &eframe::CreationContext<'_>) {
+        if self.hwnd.is_some() {
+            return;
+        }
+        self.hwnd = window_handle(cc);
+        #[cfg(windows)]
+        if let Some(hwnd) = self.hwnd {
+            crate::desktop::windows::set_window_icons(hwnd);
+            // the controls could not start without a window: now they can
+            if self.media.is_none() && self.want_media {
+                self.set_media(true);
+            }
         }
     }
 
@@ -110,6 +111,7 @@ impl System {
 
     /// Turn the media keys / system media controls on or off.
     pub fn set_media(&mut self, on: bool) {
+        self.want_media = on;
         if !on {
             self.media = None;
             return;
@@ -183,7 +185,7 @@ fn non_empty(s: &str) -> Option<&str> {
 }
 
 #[cfg(windows)]
-fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
+pub fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match cc.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut std::ffi::c_void),
@@ -192,7 +194,7 @@ fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_vo
 }
 
 #[cfg(not(windows))]
-fn window_handle(_cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
+pub fn window_handle(_cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
     None
 }
 

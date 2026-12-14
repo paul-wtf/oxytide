@@ -32,7 +32,7 @@ mod imp {
         }
     }
 
-    pub fn listen(ctx: eframe::egui::Context) -> Receiver<String> {
+    pub fn listen() -> Receiver<String> {
         let (tx, rx) = mpsc::channel();
         let path = socket_path();
         let _ = std::fs::remove_file(&path);
@@ -51,10 +51,8 @@ mod imp {
                             if line.len() as u64 > MAX_LINE {
                                 continue;
                             }
-                            #[cfg(target_os = "linux")]
-                            crate::kwin::wake_if_hidden();
                             let _ = tx.send(line);
-                            ctx.request_repaint();
+                            crate::wake::wake();
                         }
                     }
                 });
@@ -73,7 +71,7 @@ mod imp {
         false
     }
 
-    pub fn listen(_ctx: eframe::egui::Context) -> Receiver<String> {
+    pub fn listen() -> Receiver<String> {
         mpsc::channel().1
     }
 }
@@ -82,6 +80,6 @@ pub fn forward(message: &str) -> bool {
     imp::forward(message)
 }
 
-pub fn listen(ctx: eframe::egui::Context) -> Receiver<String> {
-    imp::listen(ctx)
+pub fn listen() -> Receiver<String> {
+    imp::listen()
 }

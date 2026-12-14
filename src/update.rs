@@ -44,13 +44,12 @@ pub enum UpdateEv {
 pub struct Updater {
     tx: Sender<UpdateEv>,
     rx: Receiver<UpdateEv>,
-    ctx: egui::Context,
 }
 
 impl Updater {
-    pub fn new(ctx: egui::Context) -> Self {
+    pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx, ctx }
+        Self { tx, rx }
     }
 
     pub fn poll(&self) -> Vec<UpdateEv> {
@@ -58,27 +57,27 @@ impl Updater {
     }
 
     pub fn check(&self, manual: bool) {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = latest().map_err(|e| format!("{e:#}"));
             let _ = tx.send(UpdateEv::Checked { manual, result });
-            ctx.request_repaint();
+            crate::wake::wake();
         });
     }
 
     pub fn install(&self, asset: Asset) {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = download(&asset, |p| {
                 let _ = tx.send(UpdateEv::Progress(p));
-                ctx.request_repaint();
+                crate::wake::wake();
             })
             .and_then(|bytes| replace_running(&bytes));
             let _ = tx.send(match result {
                 Ok(()) => UpdateEv::Installed,
                 Err(e) => UpdateEv::InstallFailed(format!("{e:#}")),
             });
-            ctx.request_repaint();
+            crate::wake::wake();
         });
     }
 }

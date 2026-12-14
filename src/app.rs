@@ -242,7 +242,15 @@ pub struct App {
     playing_from: Option<String>,
     pending_play: Option<String>,
     dialog: Option<Dialog>,
-    egui_ctx: egui::Context,
+    /// The open window's context; `None` while there is no window.
+    egui_ctx: Option<egui::Context>,
+    /// Something asked for the window while there was none.
+    window_wanted: bool,
+    /// The window is closing because it goes to the tray, not because the app quits.
+    closing_to_tray: bool,
+    /// The GPU side of the window that closed, to give back once it is gone.
+    #[cfg(target_os = "linux")]
+    pub egl: crate::egl::Closing,
     sync_budget: u32,
     last_query: String,
 
@@ -374,8 +382,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_link: Option<String>) -> Self {
-        ui::apply_theme(&cc.egui_ctx);
+    pub fn new(start_link: Option<String>) -> Self {
 
         let cfg = Settings::load();
         #[cfg(debug_assertions)]
@@ -432,7 +439,7 @@ impl App {
             link_rx: if cfg!(debug_assertions) && std::env::var_os("OXYTIDE_SHOT").is_some() {
                 std::sync::mpsc::channel().1
             } else {
-                crate::ipc::listen(cc.egui_ctx.clone())
+                crate::ipc::listen()
             },
             home: Vec::new(),
             radio_for: None,
@@ -440,7 +447,11 @@ impl App {
             playing_from: None,
             pending_play: None,
             dialog: None,
-            egui_ctx: cc.egui_ctx.clone(),
+            egui_ctx: None,
+            window_wanted: true,
+            closing_to_tray: false,
+            #[cfg(target_os = "linux")]
+            egl: crate::egl::Closing::default(),
             sync_budget: 0,
             last_query: String::new(),
             queue: Vec::new(),
@@ -492,11 +503,11 @@ impl App {
             cover_flood_secs: 1.4,
             search_hint: 0,
             track_changed: Instant::now(),
-            updater: Updater::new(cc.egui_ctx.clone()),
+            updater: Updater::new(),
             update: UpdateState::default(),
             cover_pick: None,
             cover_preview: None,
-            system: System::new(cc),
+            system: System::new(),
             window_hidden: false,
             frame_at: Instant::now(),
             hidden_at: Instant::now(),
@@ -600,7 +611,7 @@ impl App {
 
     // ---------------------------------------------------------------- events
 
-    fn handle_net_events(&mut self, ctx: &egui::Context) {
+    fn handle_net_events(&mut self) {
         while let Some(ev) = self.net.try_recv() {
             match ev {
                 Ev::DeviceCode {
@@ -734,6 +745,8 @@ impl App {
                     if url.is_empty() {
                         continue;
                     }
+                    // without a window there is nothing to show it in
+                    let Some(ctx) = self.egui_ctx.clone() else { continue };
                     self.make_wallpaper(&url, &rgba, width, height);
                     let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
                     let texture = ctx.load_texture(&url, image, egui::TextureOptions::LINEAR);
@@ -778,7 +791,9 @@ impl App {
                     }
                 }
                 Ev::Copy(text) => {
-                    ctx.copy_text(text);
+                    if let Some(ctx) = &self.egui_ctx {
+                        ctx.copy_text(text);
+                    }
                     self.toast("Link copied".into());
                 }
                 Ev::Open(opened, true) => {
@@ -1581,8 +1596,7 @@ impl App {
     /// Open a Spotify or TIDAL link (pasted, passed on the command line or
     /// handed over by a second instance).
     fn open_external(&mut self, text: &str) {
-        let ctx = self.egui_ctx.clone();
-        self.show_window(&ctx);
+        self.show_window();
         let Some(link) = link::parse(text) else { return };
         if link.service == link::Service::Spotify && link.kind == link::Kind::Playlist {
             self.start_import(link.id);
@@ -1620,7 +1634,9 @@ impl App {
     fn share_url(&mut self, tidal_url: String, target: ShareTarget) {
         let target = match target {
             ShareTarget::Tidal => {
-                self.egui_ctx.copy_text(tidal_url);
+                if let Some(ctx) = &self.egui_ctx {
+                    ctx.copy_text(tidal_url);
+                }
                 self.toast("TIDAL link copied".into());
                 return;
             }
@@ -1679,12 +1695,13 @@ impl App {
     /// Blurred backdrop and palette for the current cover (only that one:
     /// every other cover would just waste memory).
     fn make_wallpaper(&mut self, url: &str, rgba: &[u8], width: usize, height: usize) {
+        let Some(ctx) = self.egui_ctx.clone() else { return };
         if self.blur_tex.contains_key(url) || self.wallpaper_url().as_deref() != Some(url) {
             return;
         }
         self.palettes.insert(url.to_string(), ui::palette_from_rgba(rgba, width, height));
         let thumb = ui::blur_thumb(rgba, width, height);
-        let tex = self.egui_ctx.load_texture(format!("bg:{url}"), thumb, egui::TextureOptions::LINEAR);
+        let tex = ctx.load_texture(format!("bg:{url}"), thumb, egui::TextureOptions::LINEAR);
         self.blur_tex.insert(url.to_string(), tex);
     }
 
@@ -1702,6 +1719,7 @@ impl App {
     }
 
     fn request_cover(&mut self, url: &str) {
+        let Some(ctx) = self.egui_ctx.clone() else { return };
         if url.is_empty() || self.textures.contains_key(url) {
             return;
         }
@@ -1716,11 +1734,10 @@ impl App {
                     let pixels = rgba.as_raw();
                     self.make_wallpaper(url, pixels, size[0], size[1]);
                     let image = egui::ColorImage::from_rgba_unmultiplied(size, pixels);
-                    let texture =
-                        self.egui_ctx.load_texture(url, image, egui::TextureOptions::LINEAR);
+                    let texture = ctx.load_texture(url, image, egui::TextureOptions::LINEAR);
                     self.textures.insert(url.to_string(), texture);
                     self.requested.insert(url.to_string());
-                    self.egui_ctx.request_repaint();
+                    ctx.request_repaint();
                     return;
                 }
             }
@@ -1819,7 +1836,7 @@ impl App {
     }
 
     /// Media keys, tray and close-to-tray.
-    fn handle_system(&mut self, ctx: &egui::Context) {
+    fn handle_system(&mut self) {
         // no answer about the album in time: show the song with what we can tell without it
         if let Some((id, since)) = self.discord_wait {
             if since.elapsed() > Duration::from_millis(2500) {
@@ -1828,23 +1845,6 @@ impl App {
                     self.send_discord_track(&track, None);
                 }
             }
-        }
-
-        // a window we hid that has the focus again was brought back by the desktop itself
-        if self.window_hidden
-            && self.hidden_at.elapsed() > HIDE_SETTLE
-            && ctx.input(|i| i.viewport().focused == Some(true))
-        {
-            self.window_hidden = false;
-        }
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.quitting
-            && self.cfg.close_to_tray
-            && self.system.tray_active()
-            && !closing_for_good(self.window_hidden, self.hidden_at.elapsed(), session_ending)
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hide_window(ctx);
         }
 
         for event in self.system.poll() {
@@ -1861,17 +1861,20 @@ impl App {
                         self.seek(pos.clamp(0.0, (self.duration - 0.5).max(0.0)));
                     }
                 }
-                SysEvent::Show => self.show_window(ctx),
+                SysEvent::Show => self.show_window(),
                 SysEvent::ToggleWindow => {
-                    if self.window_hidden || !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
-                        self.show_window(ctx);
+                    let focused = self.egui_ctx.as_ref().is_some_and(|c| c.input(|i| i.viewport().focused.unwrap_or(true)));
+                    if self.window_hidden || !focused {
+                        self.show_window();
                     } else {
-                        self.hide_window(ctx);
+                        self.hide_window();
                     }
                 }
                 SysEvent::Quit => {
                     self.quitting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    if let Some(ctx) = &self.egui_ctx {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
             }
         }
@@ -1896,30 +1899,126 @@ impl App {
         }
     }
 
-    fn show_window(&mut self, ctx: &egui::Context) {
+    fn show_window(&mut self) {
         self.window_hidden = false;
-        #[cfg(target_os = "linux")]
-        if crate::kwin::available() {
-            crate::kwin::set_hidden(false);
+        match &self.egui_ctx {
+            Some(ctx) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            None => self.window_wanted = true,
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
-    fn hide_window(&mut self, ctx: &egui::Context) {
+    /// Send the window to the tray. Where the window can be shown again as it was (Windows), it is
+    /// only hidden; elsewhere it is closed, which also gives back everything it held (textures,
+    /// the GPU context), and opened anew when needed.
+    fn hide_window(&mut self) {
         self.window_hidden = true;
         self.hidden_at = Instant::now();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        // Wayland can't hide a window, only minimise it ...
-        if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        let Some(ctx) = &self.egui_ctx else { return };
+        if KEEP_HIDDEN_WINDOW {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            self.closing_to_tray = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // ... except KWin, which can make it vanish from the task manager and switcher too
-        #[cfg(target_os = "linux")]
-        if crate::kwin::available() {
-            crate::kwin::set_hidden(true);
+    }
+
+    /// The window's own events: a request to close it, and (Windows) the desktop showing it again.
+    fn window_events(&mut self, ctx: &egui::Context) {
+        // a window we hid that has the focus again was brought back by the desktop itself
+        if self.window_hidden && self.hidden_at.elapsed() > HIDE_SETTLE && ctx.input(|i| i.viewport().focused == Some(true)) {
+            self.window_hidden = false;
         }
+        if !ctx.input(|i| i.viewport().close_requested()) || self.quitting || self.closing_to_tray {
+            return;
+        }
+        if self.cfg.close_to_tray && self.system.tray_active() && !session_ending() {
+            if KEEP_HIDDEN_WINDOW {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            self.hide_window();
+        } else {
+            self.quitting = true;
+        }
+    }
+
+    /// A window was opened for this app.
+    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
+        ui::apply_theme(&cc.egui_ctx);
+        self.egui_ctx = Some(cc.egui_ctx.clone());
+        crate::wake::set_window(Some(cc.egui_ctx.clone()));
+        self.system.set_window(cc);
+        self.window_wanted = false;
+        self.window_hidden = false;
+        self.closing_to_tray = false;
+        self.frame_at = Instant::now();
+    }
+
+    /// The window is gone: drop everything that belonged to it.
+    pub fn detach(&mut self) {
+        if !self.closing_to_tray {
+            // closed in a way the app did not see coming: that ends it
+            self.quitting = true;
+        }
+        crate::wake::set_window(None);
+        self.egui_ctx = None;
+        self.textures.clear();
+        self.blur_tex.clear();
+        self.requested.clear();
+        self.wall_tried.clear();
+        self.cover_preview = None;
+        self.cover3d = crate::cover3d::Cover3d::default();
+        self.animated = crate::animcover::Covers::default();
+        self.lyrics_view.clear();
+        self.remember_position();
+        self.maybe_save();
+        crate::fsx::trim_heap();
+    }
+
+    /// Should the app end (instead of waiting in the tray)?
+    pub fn quitting(&self) -> bool {
+        self.quitting
+    }
+
+    /// Keep playing without a window until one is wanted (`true`) or the app should end (`false`).
+    pub fn run_closed(&mut self) -> bool {
+        let mut waiter = crate::wake::Waiter::new();
+        loop {
+            self.tick();
+            if self.quitting {
+                return false;
+            }
+            if self.window_wanted {
+                return true;
+            }
+            // often enough for the next song and the desktop's position display, rarely otherwise
+            let busy = self.playing || self.loading.is_some() || self.login_busy || self.import.is_some();
+            waiter.wait(if busy { Duration::from_millis(200) } else { Duration::from_secs(2) });
+        }
+    }
+
+    /// Everything that does not need a window: answers from the network and the audio engine, the
+    /// desktop, updates, the overlay, links from other instances, saving.
+    fn tick(&mut self) {
+        self.handle_net_events();
+        self.handle_audio_events();
+        self.handle_system();
+        self.handle_updates();
+        self.handle_overlay();
+        self.refresh_preload();
+        while let Ok(text) = self.link_rx.try_recv() {
+            self.open_external(&text);
+        }
+        self.maybe_save();
+    }
+
+    /// The app ends: keep where the song was.
+    pub fn finish(&mut self) {
+        self.remember_position();
+        self.cfg.save();
     }
 
     fn touch(&mut self) {
@@ -4400,8 +4499,7 @@ impl App {
                     self.cfg.tray = tray;
                     self.system.set_tray(tray);
                     if !tray && self.window_hidden {
-                        let ctx = ui.ctx().clone();
-                        self.show_window(&ctx);
+                        self.show_window();
                     }
                     self.touch();
                 }
@@ -4829,6 +4927,33 @@ fn navigation_input(input: &mut egui::RawInput, mut navigate: impl FnMut(egui::P
     });
 }
 
+/// The window of the app: lends the app to eframe for as long as the window is open.
+pub struct Window<'a> {
+    app: &'a mut App,
+}
+
+impl<'a> Window<'a> {
+    pub fn new(app: &'a mut App) -> Self {
+        Self { app }
+    }
+}
+
+impl eframe::App for Window<'_> {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.app.raw_input_hook(ctx, input);
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "linux")]
+        self.app.egl.note();
+        self.app.on_exit(gl);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.app.update(ctx, frame);
+    }
+}
+
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
         navigation_input(input, |button| {
@@ -4843,29 +4968,20 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.remember_position();
-        self.cfg.save();
+        self.detach();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // no vsync there (see `main`): do not draw faster than a screen can show
         if on_wayland() {
-            let gap = if self.window_hidden { HIDDEN_FRAME_GAP } else { FRAME_GAP };
-            std::thread::sleep(gap.saturating_sub(self.frame_at.elapsed()));
+            std::thread::sleep(FRAME_GAP.saturating_sub(self.frame_at.elapsed()));
         }
         self.frame_at = Instant::now();
         #[cfg(debug_assertions)]
         self.debug_shot(ctx);
         self.sync_budget = 24;
-        self.handle_net_events(ctx);
-        self.handle_audio_events();
-        self.handle_system(ctx);
-        self.handle_updates();
-        self.handle_overlay();
-        self.refresh_preload();
-        while let Ok(text) = self.link_rx.try_recv() {
-            self.open_external(&text);
-        }
+        self.window_events(ctx);
+        self.tick();
         self.prefetch_covers();
         let full = self.now_open && self.current.is_some() && self.user.is_some();
         if full && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() {
@@ -5080,7 +5196,6 @@ impl eframe::App for App {
         self.profile_menu(ctx);
         self.settings_modal(ctx);
         self.status_toast(ctx);
-        self.maybe_save();
 
         let interval = if self.playing && self.settings_open && self.settings_tab == SettingsTab::Equalizer {
             33
@@ -5097,9 +5212,10 @@ impl eframe::App for App {
 
 // ------------------------------------------------------------- free helpers
 
-/// The shortest time between two frames on Wayland, and the same while the window is hidden.
+/// The shortest time between two frames on Wayland.
 const FRAME_GAP: Duration = Duration::from_micros(6_900);
-const HIDDEN_FRAME_GAP: Duration = Duration::from_millis(100);
+/// Windows can hide a window and show it again as it was; elsewhere going to the tray closes it.
+const KEEP_HIDDEN_WINDOW: bool = cfg!(windows);
 /// Hiding takes the desktop a moment; until then a second click on "close" can still arrive.
 const HIDE_SETTLE: Duration = Duration::from_secs(2);
 
@@ -5115,28 +5231,6 @@ fn session_ending() -> bool {
         return crate::kwin::session_ending();
     }
     false
-}
-
-/// A request to close the window that must end the app instead of sending it to the tray: nobody
-/// can click "close" on a hidden window, so that is the session ending; a visible one has to ask.
-fn closing_for_good(hidden: bool, hidden_for: Duration, session_ending: impl Fn() -> bool) -> bool {
-    (hidden && hidden_for > HIDE_SETTLE) || session_ending()
-}
-
-#[cfg(test)]
-mod close_tests {
-    use super::*;
-
-    #[test]
-    fn closing_ends_the_app_only_when_the_session_ends() {
-        let long = Duration::from_secs(60);
-        // the close button, also clicked twice
-        assert!(!closing_for_good(false, long, || false));
-        assert!(!closing_for_good(true, Duration::from_millis(300), || false));
-        // shutdown, in the tray or with the window open
-        assert!(closing_for_good(true, long, || false));
-        assert!(closing_for_good(false, long, || true));
-    }
 }
 
 /// A size on disk, measured every few seconds on a thread of its own: walking a cache with

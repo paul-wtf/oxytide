@@ -2773,6 +2773,7 @@ dependencies = [
  "env_logger",
  "image",
  "ksni",
+ "libloading",
  "log",
  "md5",
  "mp4",

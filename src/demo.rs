@@ -25,7 +25,8 @@ pub fn settings(mut cfg: Settings) -> Settings {
     cfg.country_code = "US".into();
     cfg.discord = false;
     cfg.media_keys = false;
-    cfg.tray = false;
+    // `OXYTIDE_DEMO_TRAY=1`: with the tray icon, to try closing to the tray
+    cfg.tray = std::env::var_os("OXYTIDE_DEMO_TRAY").is_some();
     cfg.link_handler = false;
     cfg.check_updates = false;
     cfg.auto_update = false;

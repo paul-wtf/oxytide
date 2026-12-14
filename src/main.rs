@@ -12,6 +12,8 @@ mod cover3d;
 mod demo;
 mod desktop;
 mod discord;
+#[cfg(target_os = "linux")]
+mod egl;
 mod eq;
 mod fsx;
 mod import;
@@ -35,6 +37,7 @@ mod tidal;
 mod transition;
 mod ui;
 mod update;
+mod wake;
 
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,oxytide=info")).init();
@@ -79,6 +82,39 @@ fn main() -> eframe::Result<()> {
         });
     }
 
+    let mut app = app::App::new(link_arg);
+    let mut first = true;
+    loop {
+        let app_ref = &mut app;
+        let result = eframe::run_native(
+            "oxytide",
+            native_options(),
+            Box::new(move |cc| {
+                app_ref.attach(cc);
+                Ok(Box::new(app::Window::new(app_ref)))
+            }),
+        );
+        if let Err(e) = result {
+            // a later window that cannot open (the display is gone): end like a quit
+            if first {
+                return Err(e);
+            }
+            log::error!("could not open the window again: {e}");
+            break;
+        }
+        first = false;
+        #[cfg(target_os = "linux")]
+        app.egl.release();
+        // closed to the tray: play on without a window until it is wanted again
+        if app.quitting() || !app.run_closed() {
+            break;
+        }
+    }
+    app.finish();
+    Ok(())
+}
+
+fn native_options() -> eframe::NativeOptions {
     #[allow(unused_mut)]
     let mut size = [1080.0, 720.0];
     // debug builds: `OXYTIDE_SIZE=1440x900` for screenshots
@@ -96,17 +132,11 @@ fn main() -> eframe::Result<()> {
     if let Some(icon) = app_icon() {
         viewport = viewport.with_icon(icon);
     }
-    // With vsync, drawing on Wayland waits until the compositor shows the window. For a hidden one
-    // that never happens: the whole loop would stand still (no next song, no answer to "close",
-    // which holds up a shutdown). `App::update` limits the frame rate instead.
+    // Without vsync: drawing on Wayland would otherwise wait while the compositor does not show
+    // the window (minimised), and with it everything else the frame does. `App::update` limits
+    // the frame rate instead.
     let vsync = !app::on_wayland();
-    let options = eframe::NativeOptions { viewport, vsync, ..Default::default() };
-
-    eframe::run_native(
-        "oxytide",
-        options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc, link_arg)))),
-    )
+    eframe::NativeOptions { viewport, vsync, ..Default::default() }
 }
 
 /// The window/taskbar icon.
