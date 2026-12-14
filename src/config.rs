@@ -74,6 +74,16 @@ pub struct Settings {
     pub normalize: bool,
     /// The best quality to stream (less needs less data).
     pub stream_quality: StreamQuality,
+    /// The quality downloaded songs are saved in.
+    pub download_quality: StreamQuality,
+    /// Where downloads go (empty: `<data>/oxytide/downloads`).
+    pub download_dir: String,
+    /// Space downloads may take at most (GB, 0: no limit).
+    pub download_limit_gb: f32,
+    /// Space downloads always leave free on the disk (GB).
+    pub download_min_free_gb: f32,
+    /// Downloads wait until this is switched off again.
+    pub downloads_paused: bool,
 
     pub eq: EqSettings,
     pub recent_searches: Vec<String>,
@@ -159,6 +169,11 @@ impl Default for Settings {
             crossfade_secs: 6.0,
             normalize: true,
             stream_quality: StreamQuality::Lossless,
+            download_quality: StreamQuality::Lossless,
+            download_dir: String::new(),
+            download_limit_gb: 0.0,
+            download_min_free_gb: 2.0,
+            downloads_paused: false,
             eq: EqSettings::default(),
             recent_searches: Vec::new(),
             sidebar_expanded: false,

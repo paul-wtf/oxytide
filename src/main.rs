@@ -12,6 +12,7 @@ mod cover3d;
 mod demo;
 mod desktop;
 mod discord;
+mod download;
 #[cfg(target_os = "linux")]
 mod egl;
 mod eq;

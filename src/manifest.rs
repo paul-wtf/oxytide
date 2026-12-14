@@ -25,6 +25,8 @@ pub enum Source {
     /// An initialisation segment followed by media segments, together one fragmented MP4.
     /// `starts` holds where each media segment begins in the track (seconds).
     Segments { init: String, media: Vec<String>, starts: Vec<f64> },
+    /// A saved song on disk.
+    Local(crate::download::Local),
 }
 
 impl Default for Source {
@@ -39,6 +41,7 @@ impl Source {
         let url = match self {
             Source::File(url) => url,
             Source::Segments { init, .. } => init,
+            Source::Local(_) => return "disk",
         };
         let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
         rest.split(['/', '?', '#']).next().unwrap_or("")

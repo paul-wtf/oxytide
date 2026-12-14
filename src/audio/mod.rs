@@ -24,6 +24,10 @@ use crate::model::Track;
 use crate::transition::{self, Transition};
 #[cfg(test)]
 pub use decode::decode_some;
+#[cfg(test)]
+pub use decode::tests::wav as test_wav;
+#[cfg(test)]
+pub use stream::tests::serve as test_server;
 use decode::Feed;
 use output::{MixCmd, MixEv, Output, Slot};
 

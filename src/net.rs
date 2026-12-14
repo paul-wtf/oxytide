@@ -64,6 +64,11 @@ pub enum Cmd {
         preload: bool,
     },
     Image(String),
+    /// Look up the stream of a song to save, in `quality` or below.
+    ResolveDownload {
+        track_id: u64,
+        quality: String,
+    },
     /// Load an artist page (top tracks and releases).
     LoadArtist {
         id: u64,
@@ -208,6 +213,13 @@ pub enum Ev {
     /// A link (e.g. a short link) turned out to be a Spotify playlist: import it.
     SpotifyPlaylist(String),
     Error(String),
+    /// A request failed for lack of a connection.
+    Offline,
+    /// The stream of a song to save (or why there is none).
+    DownloadStream {
+        track_id: u64,
+        info: Result<StreamInfo, String>,
+    },
 }
 
 /// Commands waiting for the network worker at most; more means it is stuck, and the UI must not
@@ -292,6 +304,7 @@ async fn worker(
         // Edits stay in this loop, one after the other, in the order they were made.
         let cmd = match cmd {
             Cmd::ResolveTrack { .. }
+            | Cmd::ResolveDownload { .. }
             | Cmd::LoadTrackInfo { .. }
             | Cmd::LoadPlaylist { .. }
             | Cmd::LoadArtist { .. }
@@ -314,6 +327,7 @@ async fn worker(
             Cmd::SetQuality(quality) => client.set_max_quality(&quality),
             Cmd::LoadUser => load_user(&mut client, &ev).await,
             Cmd::ResolveTrack { .. }
+            | Cmd::ResolveDownload { .. }
             | Cmd::LoadTrackInfo { .. }
             | Cmd::LoadPlaylist { .. }
             | Cmd::LoadArtist { .. }
@@ -487,13 +501,32 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>) {
             // the app tries again a little later
             Err(e) if preload => {
                 log::warn!("preload resolve failed: {}", crate::http::describe(&e));
+                if is_offline(&e) {
+                    let _ = ev.send(Ev::Offline);
+                }
                 let _ = ev.send(Ev::PreloadFailed { track_id });
             }
             Err(e) => {
                 log::warn!("stream failed: {}", crate::http::describe(&e));
+                if is_offline(&e) {
+                    let _ = ev.send(Ev::Offline);
+                }
                 let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()) });
             }
         },
+        Cmd::ResolveDownload { track_id, quality } => {
+            let info = match client.download_info(track_id, &quality).await {
+                Ok(info) => Ok(info),
+                Err(e) => {
+                    log::warn!("download lookup failed: {}", crate::http::describe(&e));
+                    if is_offline(&e) {
+                        let _ = ev.send(Ev::Offline);
+                    }
+                    Err(crate::http::redact(&e.to_string()))
+                }
+            };
+            let _ = ev.send(Ev::DownloadStream { track_id, info });
+        }
         Cmd::LoadTrackInfo { track_id } => {
             let lyrics = client.lyrics(track_id).await.unwrap_or_else(|e| {
                 log::warn!("lyrics failed: {}", crate::http::describe(&e));
@@ -1006,8 +1039,16 @@ fn send_image(url: &str, bytes: &[u8], ev: &Sender<Ev>) -> bool {
     true
 }
 
+/// The error comes from having no connection (not from TIDAL refusing something).
+pub fn is_offline(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout()))
+}
+
 fn send_error(ev: &Sender<Ev>, error: anyhow::Error) {
     log::warn!("network error: {}", crate::http::describe(&error));
+    if is_offline(&error) {
+        let _ = ev.send(Ev::Offline);
+    }
     if crate::tidal::is_session_expired(&error) {
         let _ = ev.send(Ev::SessionExpired);
         return;

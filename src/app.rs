@@ -243,6 +243,18 @@ pub struct App {
     liked_ids: HashSet<u64>,
     playing_from: Option<String>,
     pending_play: Option<String>,
+    /// Saved songs, for playing without a connection.
+    downloads: crate::download::Downloads,
+    /// Requests fail for lack of a connection: only saved songs play.
+    offline: bool,
+    /// When to try the connection again while offline.
+    offline_probe: Instant,
+    /// The library shows only what is downloaded.
+    library_downloads: bool,
+    /// "Delete all downloads" was clicked once: the next click deletes them.
+    confirm_clear_downloads: bool,
+    /// The folder dialog for downloads, while it is open.
+    download_pick: Option<std::sync::mpsc::Receiver<std::path::PathBuf>>,
     dialog: Option<Dialog>,
     /// The open window's context; `None` while there is no window.
     egui_ctx: Option<egui::Context>,
@@ -405,6 +417,14 @@ impl App {
         discord.send(DiscordCmd::SetFormat(cfg.discord_format.clone()));
 
         let logged_in = cfg.is_logged_in();
+        let mut downloads = crate::download::Downloads::new((!cfg.download_dir.is_empty()).then(|| std::path::PathBuf::from(&cfg.download_dir)));
+        downloads.set_limits(cfg.download_limit_gb, cfg.download_min_free_gb);
+        downloads.paused = cfg.downloads_paused;
+        downloads.quality = cfg.download_quality.api().to_string();
+        if let Some(id) = cfg.user_id.filter(|_| logged_in) {
+            // saved songs play before (or without) the network answering
+            downloads.sign_in(id);
+        }
         let user = logged_in.then(|| User {
             name: cfg.user_name.clone(),
             country: cfg.country_code.clone(),
@@ -448,6 +468,12 @@ impl App {
             liked_ids: HashSet::new(),
             playing_from: None,
             pending_play: None,
+            downloads,
+            offline: false,
+            offline_probe: Instant::now(),
+            library_downloads: false,
+            confirm_clear_downloads: false,
+            download_pick: None,
             dialog: None,
             egui_ctx: None,
             window_wanted: true,
@@ -615,7 +641,19 @@ impl App {
 
     fn handle_net_events(&mut self) {
         while let Some(ev) = self.net.try_recv() {
+            // an answer with content: the connection is there
+            if matches!(ev, Ev::LoggedIn { .. } | Ev::Playlists(_) | Ev::PlaylistTracks { .. } | Ev::Home(_) | Ev::Search { .. } | Ev::Stream { .. } | Ev::Artist(_)) && self.offline {
+                self.offline = false;
+                self.toast("Back online".into());
+            }
             match ev {
+                Ev::Offline => {
+                    if !self.offline {
+                        self.offline = true;
+                        self.offline_probe = Instant::now() + Duration::from_secs(20);
+                    }
+                }
+                Ev::DownloadStream { track_id, info } => self.downloads.resolved(track_id, info),
                 Ev::DeviceCode {
                     user_code,
                     uri,
@@ -652,6 +690,8 @@ impl App {
                     });
                     self.device_code = None;
                     self.login_busy = false;
+                    self.downloads.sign_in(user_id);
+                    self.downloads.verified();
                     self.playlists_loading = true;
                     self.view = View::Playlists;
                     self.dirty = true;
@@ -670,6 +710,7 @@ impl App {
                     self.playlists_loading = false;
                 }
                 Ev::PlaylistTracks { uuid, tracks } => {
+                    self.downloads.sync(collection_kind(&uuid), &uuid, &tracks);
                     if uuid == LIKED_UUID {
                         self.liked_count = Some(tracks.len());
                         self.liked_ids = tracks.iter().map(|t| t.id).collect();
@@ -709,37 +750,7 @@ impl App {
                     self.results = Some(results);
                     self.search_loading = false;
                 }
-                Ev::Stream { track_id, info, preload: true } => {
-                    if let Some((idx, _, id)) = self.preload {
-                        if id == track_id {
-                            if let Some(track) = self.queue.get(idx).cloned() {
-                                self.audio.send(AudioCmd::Preload {
-                                    loudness: crate::audio::Loudness::from_stream(&info),
-                                    source: info.source,
-                                    codec: info.codec,
-                                    track: Box::new(track),
-                                    quality: info.audio_quality.unwrap_or_default(),
-                                });
-                            }
-                        }
-                    }
-                }
-                Ev::Stream { track_id, info, preload: false } => {
-                    // only the latest request counts: quick skips leave older streams behind
-                    if self.loading == Some(track_id) && self.current.as_ref().map(|t| t.id) == Some(track_id) {
-                        let track = self.current.clone().unwrap();
-                        let quality = info.audio_quality.clone().unwrap_or_default();
-                        self.audio.send(AudioCmd::Load {
-                            loudness: crate::audio::Loudness::from_stream(&info),
-                            source: info.source,
-                            codec: info.codec.clone(),
-                            track: Box::new(track.clone()),
-                            play: self.autoplay,
-                            quality: quality.clone(),
-                            start_at: self.start_seek.unwrap_or(0.0),
-                        });
-                    }
-                }
+                Ev::Stream { track_id, info, preload } => self.stream_ready(track_id, info, preload),
                 Ev::Image {
                     url,
                     width,
@@ -968,10 +979,68 @@ impl App {
 
     // --------------------------------------------------------------- playback
 
+    /// The audio of a song is found (on the network or on disk): hand it to the engine.
+    fn stream_ready(&mut self, track_id: u64, info: crate::model::StreamInfo, preload: bool) {
+        if preload {
+            if let Some((idx, _, id)) = self.preload {
+                if id == track_id {
+                    if let Some(track) = self.queue.get(idx).cloned() {
+                        self.audio.send(AudioCmd::Preload {
+                            loudness: crate::audio::Loudness::from_stream(&info),
+                            source: info.source,
+                            codec: info.codec,
+                            track: Box::new(track),
+                            quality: info.audio_quality.unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        // only the latest request counts: quick skips leave older streams behind
+        if self.loading != Some(track_id) {
+            return;
+        }
+        let Some(track) = self.current.clone().filter(|t| t.id == track_id) else { return };
+        self.audio.send(AudioCmd::Load {
+            loudness: crate::audio::Loudness::from_stream(&info),
+            source: info.source,
+            codec: info.codec,
+            track: Box::new(track),
+            play: self.autoplay,
+            quality: info.audio_quality.unwrap_or_default(),
+            start_at: self.start_seek.unwrap_or(0.0),
+        });
+    }
+
+    /// Downloads: take the worker's news, look up the next songs' streams, and, while offline,
+    /// try the connection now and then.
+    fn handle_downloads(&mut self) {
+        self.downloads.poll();
+        if self.user.is_none() {
+            return;
+        }
+        if self.offline {
+            if Instant::now() >= self.offline_probe {
+                self.offline_probe = Instant::now() + Duration::from_secs(30);
+                self.net.send(Cmd::LoadHome);
+            }
+            return;
+        }
+        while let Some(track_id) = self.downloads.next_to_resolve() {
+            self.net.send(Cmd::ResolveDownload { track_id, quality: self.downloads.quality.clone() });
+        }
+    }
+
     /// The track that was to start could not be played: nothing may keep playing under its
     /// title, and an unavailable track should not stop the music, so go on to the next one
     /// (a few times in a row at most, in case the whole connection is down).
     fn playback_failed(&mut self, message: String) {
+        if let Some(id) = self.current.as_ref().map(|t| t.id).filter(|id| self.downloads.is_saved(*id)) {
+            if message.contains("damaged") {
+                self.downloads.damaged(id);
+            }
+        }
         self.loading = None;
         self.audio.send(AudioCmd::Halt);
         self.stream_failures += 1;
@@ -1047,6 +1116,23 @@ impl App {
             TrackAction::AddToQueue => {
                 self.queue_insert(track, false);
                 self.toast("Added to queue".into());
+            }
+            TrackAction::Download(true) => {
+                self.downloads.keep(crate::download::store::Collection {
+                    kind: "tracks".into(),
+                    id: "tracks".into(),
+                    title: "Songs".into(),
+                    cover: None,
+                    tracks: vec![track],
+                });
+                self.toast("Downloading".into());
+            }
+            TrackAction::Download(false) => {
+                if self.downloads.forget_track(track.id) {
+                    self.toast("It stays downloaded: a downloaded album or playlist holds it".into());
+                } else {
+                    self.toast("Download removed".into());
+                }
             }
         }
     }
@@ -1177,6 +1263,24 @@ impl App {
         self.loading = Some(track.id);
         // the old song must not play on while the new one loads
         self.audio.send(AudioCmd::Halt);
+        if let Some(info) = self.downloads.local(track.id) {
+            self.stream_ready(track.id, info, false);
+            return;
+        }
+        if self.offline {
+            // without a connection only saved songs play: go on to the next one there is
+            let n = self.queue.len();
+            let from = self.queue_index;
+            if let Some(i) = (1..n).map(|k| (from + k) % n).find(|&i| self.downloads.playable(self.queue[i].id)) {
+                self.queue_index = i;
+                self.start_current();
+            } else {
+                self.loading = None;
+                self.playing = false;
+                self.toast("You're offline, and no song in the queue is downloaded".into());
+            }
+            return;
+        }
         self.net.send(Cmd::ResolveTrack {
             track_id: track.id,
             preload: false,
@@ -1330,6 +1434,14 @@ impl App {
         let remaining = self.duration - self.position;
         let Some((_, _, id)) = want else { return };
         if self.position < 5.0 && remaining > 45.0 {
+            return;
+        }
+        if let Some(info) = self.downloads.local(id) {
+            self.preload = want;
+            self.stream_ready(id, info, true);
+            return;
+        }
+        if self.offline {
             return;
         }
         self.preload = want;
@@ -2024,6 +2136,7 @@ impl App {
         self.handle_system();
         self.handle_updates();
         self.handle_overlay();
+        self.handle_downloads();
         self.refresh_preload();
         while let Ok(text) = self.link_rx.try_recv() {
             self.open_external(&text);
@@ -2088,6 +2201,8 @@ impl App {
         self.discord.send(DiscordCmd::Clear);
         // the network side forgets the tokens too (requests under way can no longer use them)
         self.net.send(Cmd::Logout);
+        // saved songs stay (only this account can play them); Settings can delete them
+        self.downloads.sign_out(false);
         self.device_code = None;
         self.login_busy = false;
         self.loading = None;
@@ -2325,6 +2440,13 @@ impl App {
             want_create = ui::round_icon_button(ui, egui::Id::new("library_add"), plus, icons::PLUS)
                 .on_hover_text("New playlist")
                 .clicked();
+            if self.downloads.signed_in() {
+                let filter = egui::Rect::from_center_size(egui::pos2(row.right() - 58.0, row.center().y), button);
+                let (icon, tip) = if self.library_downloads { (icons::X, "Show the whole library") } else { (icons::DOWNLOAD_SIMPLE, "Show only downloads") };
+                if ui::round_icon_button(ui, egui::Id::new("library_downloads"), filter, icon).on_hover_text(tip).clicked() {
+                    self.library_downloads = !self.library_downloads;
+                }
+            }
         }
         if toggle {
             self.cfg.sidebar_expanded = !self.cfg.sidebar_expanded;
@@ -2332,7 +2454,7 @@ impl App {
         }
         ui.add_space(6.0);
 
-        let all = self.all_playlists();
+        let all = if self.library_downloads || (self.offline && self.playlists.is_empty()) { self.downloaded_playlists() } else { self.all_playlists() };
         let open_uuid = self.open_playlist.as_ref().map(|o| o.uuid.clone());
         let on_playlists = self.view == View::Playlists;
         let mut want = Vec::new();
@@ -2490,7 +2612,7 @@ impl App {
             want_now = resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| cover_rect.contains(p));
         }
         if let (Some(resp), Some(track)) = (now_resp, &current) {
-            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz };
+            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline };
             let liked = self.liked_ids.contains(&track.id);
             resp.context_menu(|ui| track_menu(ui, track, liked, &ctx, &mut player_action));
         }
@@ -2860,7 +2982,7 @@ impl App {
             let limit = if all { 5 } else { results.tracks.len() };
             for (i, track) in results.tracks.iter().take(limit).enumerate() {
                 let is_current = current_id == Some(track.id);
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline };
                 let resp = track_row(ui, &self.textures, i + 1, track, is_current, &mut want, &ctx, &mut menu_action);
                 if resp.clicked() {
                     play_single = Some(track.clone());
@@ -3041,6 +3163,22 @@ impl App {
         all
     }
 
+    /// The downloaded albums and playlists, as library entries.
+    fn downloaded_playlists(&self) -> Vec<Playlist> {
+        self.downloads
+            .collections()
+            .iter()
+            .filter(|c| c.kind != "tracks")
+            .map(|c| Playlist {
+                uuid: c.id.clone(),
+                title: if c.kind == "liked" { "Liked Songs".into() } else { c.title.clone() },
+                square_image: c.cover.clone(),
+                number_of_tracks: Some(u32::try_from(c.tracks.len()).unwrap_or(u32::MAX)),
+                ..Default::default()
+            })
+            .collect()
+    }
+
     fn request_collection(&self, uuid: &str) {
         if uuid == LIKED_UUID {
             self.net.send(Cmd::LoadFavorites);
@@ -3055,7 +3193,9 @@ impl App {
             self.toggle_play();
             return;
         }
-        if let Some(tracks) = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid)) {
+        if let Some(tracks) = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid))
+            .or_else(|| self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone()))
+        {
             if !tracks.is_empty() {
                 self.play_collection_tracks(tracks, Some(pl.uuid.clone()));
                 return;
@@ -3334,7 +3474,8 @@ impl App {
     }
 
     fn open_playlist_from(&mut self, pl: Playlist) {
-        let cached = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid));
+        let cached = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid))
+            .or_else(|| self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone()));
         let same = self.view == View::Playlists
             && self.open_playlist.as_ref().is_some_and(|o| o.uuid == pl.uuid);
         if !same {
@@ -3399,6 +3540,7 @@ impl App {
                     if !open.tracks.is_empty() && action_button(ui, icons::PLAY, "Play all", true).clicked() {
                         self.play_collection_tracks(open.tracks.clone(), Some(open.uuid.clone()));
                     }
+                    self.collection_download_button(ui, &open);
                     if self.card_state(&open.uuid).own && action_button(ui, icons::PENCIL_SIMPLE, "Edit details", false).clicked() {
                         self.cover_preview = None;
                         self.dialog = Some(Dialog::Edit {
@@ -3437,7 +3579,7 @@ impl App {
         let mut want = Vec::new();
         for (i, track) in open.tracks.iter().enumerate() {
             let is_current = current_id == Some(track.id);
-            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz };
+            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline };
             let resp = track_row(ui, &self.textures, i + 1, track, is_current, &mut want, &ctx, &mut menu_action);
             if resp.clicked() {
                 play = Some(i);
@@ -3449,6 +3591,38 @@ impl App {
         } else if let Some(index) = play {
             let source = Some(open.uuid.clone());
             self.play_tracks(open.tracks, index, source);
+        }
+    }
+
+    /// Download a whole album or playlist, show how far that is, or let it go.
+    fn collection_download_button(&mut self, ui: &mut egui::Ui, open: &OpenPlaylist) {
+        if !self.downloads.signed_in() || open.uuid.starts_with("artist:") {
+            return;
+        }
+        let kind = collection_kind(&open.uuid);
+        match self.downloads.progress(kind, &open.uuid) {
+            Some((saved, total)) => {
+                let (icon, label) = if saved >= total { (icons::CHECK_CIRCLE, "Downloaded".to_string()) } else { (icons::DOWNLOAD_SIMPLE, format!("Downloading {saved}/{total}")) };
+                if action_button(ui, icon, &label, false).on_hover_text("Click to remove the download").clicked() {
+                    self.downloads.forget(kind, &open.uuid);
+                    self.toast("Download removed".into());
+                }
+                if saved < total {
+                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                }
+            }
+            None => {
+                if !open.loading && !open.tracks.is_empty() && action_button(ui, icons::DOWNLOAD_SIMPLE, "Download", false).clicked() {
+                    self.downloads.keep(crate::download::store::Collection {
+                        kind: kind.into(),
+                        id: open.uuid.clone(),
+                        title: open.title.clone(),
+                        cover: open.cover.clone(),
+                        tracks: open.tracks.clone(),
+                    });
+                    self.toast(format!("Downloading “{}”", open.title));
+                }
+            }
         }
     }
 
@@ -3625,7 +3799,7 @@ impl App {
             section_title(ui, "Popular tracks");
             let limit = if self.artist_all_tracks { page.top_tracks.len() } else { 5 };
             for (i, track) in page.top_tracks.iter().take(limit).enumerate() {
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline };
                 let resp = track_row(
                     ui,
                     &self.textures,
@@ -4104,6 +4278,8 @@ impl App {
                 self.quality_settings(ui);
                 ui.add_space(10.0);
                 self.transition_settings(ui);
+                ui.add_space(10.0);
+                self.download_settings(ui);
                 ui.add_space(10.0);
                 settings_label(ui, "Keyboard shortcuts");
                 // each entry: alternatives separated by " / ", keys within one by "+"
@@ -4750,6 +4926,121 @@ impl App {
         }
     }
 
+    fn download_settings(&mut self, ui: &mut egui::Ui) {
+        use crate::config::StreamQuality;
+        settings_label(ui, "Downloads");
+        ui.label(
+            RichText::new("Downloaded albums, playlists and songs play without a connection. They are encrypted for this computer and your account; without signing in for 30 days they do not play until you are online again.")
+                .size(12.5)
+                .color(TEXT_DIM),
+        );
+        ui.add_space(6.0);
+        let before = self.cfg.download_quality;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Quality").size(13.0));
+            ui.add_space(6.0);
+            for (q, label) in [(StreamQuality::Lossless, "Lossless"), (StreamQuality::High, "High"), (StreamQuality::Low, "Data saver")] {
+                let width = 30.0 + label.chars().count() as f32 * 7.5;
+                if pill(ui, label, self.cfg.download_quality == q, width).clicked() {
+                    self.cfg.download_quality = q;
+                }
+            }
+        });
+        if before != self.cfg.download_quality {
+            self.downloads.quality = self.cfg.download_quality.api().to_string();
+            self.touch();
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Saved in {}", self.downloads.dir().display())).size(12.5).color(TEXT_DIM));
+            if action_button(ui, icons::FOLDER_OPEN, "Change…", false).clicked() && self.download_pick.is_none() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.download_pick = Some(rx);
+                let ctx = ui.ctx().clone();
+                let spawned = std::thread::Builder::new().name("oxytide-pick".into()).spawn(move || {
+                    // the Linux portal dialog needs a Tokio runtime
+                    let picked = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()
+                        .and_then(|rt| rt.block_on(rfd::AsyncFileDialog::new().set_title("Folder for downloads").pick_folder()));
+                    if let Some(dir) = picked {
+                        let _ = tx.send(dir.path().to_path_buf());
+                    }
+                    ctx.request_repaint();
+                });
+                if spawned.is_err() {
+                    self.download_pick = None;
+                }
+            }
+        });
+        if let Some(dir) = self.download_pick.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.download_pick = None;
+            let dir = dir.join("oxytide-downloads");
+            match self.downloads.move_to(dir.clone()) {
+                Ok(()) => {
+                    self.cfg.download_dir = dir.display().to_string();
+                    self.touch();
+                    self.toast("Downloads moved".into());
+                }
+                Err(e) => self.toast(format!("Could not move the downloads: {e}")),
+            }
+        }
+        let used = self.downloads.used();
+        let limit = self.cfg.download_limit_gb;
+        let usage = if limit > 0.0 { format!("{} of {limit:.0} GB used", human_bytes(used)) } else { format!("{} used", human_bytes(used)) };
+        let waiting = self.downloads.pending();
+        let state = if self.downloads.locked() && self.downloads.signed_in() {
+            " · paused until TIDAL confirms the account".to_string()
+        } else if self.cfg.downloads_paused {
+            " · paused".to_string()
+        } else if self.downloads.no_space {
+            " · stopped: not enough space".to_string()
+        } else if waiting > 0 {
+            format!(" · {waiting} songs to go")
+        } else {
+            String::new()
+        };
+        ui.label(RichText::new(format!("{usage}{state}")).size(13.0));
+        ui.add_space(4.0);
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Use at most").size(12.5).color(TEXT_DIM));
+            changed |= ui.add(egui::Slider::new(&mut self.cfg.download_limit_gb, 0.0..=1000.0).logarithmic(true).integer().suffix(" GB").custom_formatter(|v, _| if v < 0.5 { "no limit".into() } else { format!("{v:.0}") })).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Always leave free").size(12.5).color(TEXT_DIM));
+            changed |= ui.add(egui::Slider::new(&mut self.cfg.download_min_free_gb, 0.0..=100.0).integer().suffix(" GB")).changed();
+        });
+        if changed {
+            self.downloads.set_limits(self.cfg.download_limit_gb, self.cfg.download_min_free_gb);
+            self.touch();
+        }
+        let mut paused = self.cfg.downloads_paused;
+        if toggle_row(ui, &mut paused, "Pause downloads", "Songs wait until this is switched off; what is downloaded so far is kept.") {
+            self.cfg.downloads_paused = paused;
+            self.downloads.paused = paused;
+            if paused {
+                self.downloads.stop_all();
+            }
+            self.touch();
+        }
+        ui.add_space(4.0);
+        let label = if self.confirm_clear_downloads { "Click again to delete all downloads" } else { "Delete all downloads" };
+        if action_button(ui, icons::TRASH, label, false).clicked() {
+            if self.confirm_clear_downloads {
+                self.downloads.clear();
+                self.confirm_clear_downloads = false;
+                self.toast("All downloads deleted".into());
+            } else {
+                self.confirm_clear_downloads = true;
+            }
+        }
+        if waiting > 0 {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
     fn transition_settings(&mut self, ui: &mut egui::Ui) {
         settings_label(ui, "Transitions between tracks");
         let before = (self.cfg.transition, self.cfg.crossfade_secs);
@@ -4867,6 +5158,29 @@ impl App {
 
     /// The small notification at the bottom: a quiet glass pill with a small icon and the text.
     /// It slides up a little as it fades in and fades out again.
+    /// A small note at the top while there is no connection.
+    fn offline_pill(&self, ctx: &egui::Context) {
+        if !self.offline {
+            return;
+        }
+        egui::Area::new(egui::Id::new("offline_pill"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 12.0))
+            .interactable(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let text = "Offline · downloads play";
+                let galley = ui.painter().layout_no_wrap(text.into(), egui::FontId::proportional(12.5), TEXT_DIM);
+                let size = egui::vec2(galley.size().x + 44.0, 26.0);
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let p = ui.painter();
+                let round = egui::CornerRadius::same(13);
+                p.rect_filled(rect, round, ui::with_alpha(ui::panel_solid(), 220));
+                p.rect_stroke(rect, round, egui::Stroke::new(1.0_f32, ui::EDGE), egui::StrokeKind::Inside);
+                ui::paint_icon(p, egui::pos2(rect.left() + 17.0, rect.center().y), icons::WIFI_SLASH, 14.0, TEXT_DIM, egui::FontFamily::Proportional);
+                p.galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, TEXT_DIM);
+            });
+    }
+
     fn status_toast(&mut self, ctx: &egui::Context) {
         const LIFE: f32 = 3.6;
         let Some((message, at)) = &self.toast else {
@@ -5214,6 +5528,7 @@ impl eframe::App for App {
         self.profile_menu(ctx);
         self.settings_modal(ctx);
         self.status_toast(ctx);
+        self.offline_pill(ctx);
 
         let interval = if self.playing && self.settings_open && self.settings_tab == SettingsTab::Equalizer {
             33
@@ -5388,6 +5703,8 @@ enum TrackAction {
     Share(ShareTarget),
     OpenArtist(Artist),
     OpenAlbum(Album),
+    /// Keep the song downloaded (true) or let it go.
+    Download(bool),
 }
 
 struct TrackCtx<'a> {
@@ -5395,9 +5712,22 @@ struct TrackCtx<'a> {
     playlists: &'a [Playlist],
     playing: bool,
     bars: [f32; VIZ_BARS],
+    downloads: &'a crate::download::Downloads,
+    offline: bool,
 }
 
 /// The right-click menu of a track (list rows and the player).
+/// What kind of collection a playlist id is, for keeping it downloaded.
+fn collection_kind(uuid: &str) -> &'static str {
+    if uuid == LIKED_UUID {
+        "liked"
+    } else if uuid.starts_with("album:") {
+        "album"
+    } else {
+        "playlist"
+    }
+}
+
 fn track_menu(
     ui: &mut egui::Ui,
     track: &Track,
@@ -5449,6 +5779,14 @@ fn track_menu(
             }
         });
     });
+    if ctx.downloads.signed_in() {
+        let kept = ctx.downloads.status(track.id).is_some();
+        let (icon, label) = if kept { (icons::TRASH, "Remove download") } else { (icons::DOWNLOAD_SIMPLE, "Download") };
+        if ui.button(item(icon, label)).clicked() {
+            *action = Some((track.clone(), TrackAction::Download(!kept)));
+            ui.close_menu();
+        }
+    }
     ui.separator();
     if let Some(album) = track.album.as_ref().filter(|a| a.id != 0) {
         if ui.button(item(icons::VINYL_RECORD, "Go to album")).clicked() {
@@ -5518,6 +5856,11 @@ fn track_row(
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click());
     pointer_on_hover(&resp);
+    // offline, songs that are not downloaded cannot play: they are shown faded
+    let opacity = ui.opacity();
+    if ctx.offline && !ctx.downloads.playable(track.id) {
+        ui.multiply_opacity(0.4);
+    }
     let hovered = ui.rect_contains_pointer(rect);
     let painter = ui.painter();
     if is_current {
@@ -5617,12 +5960,43 @@ fn track_row(
         *action = Some((track.clone(), TrackAction::SetLiked(!liked)));
     }
 
+    download_mark(ui, egui::pos2(rect.right() - 64.0, mid), ctx.downloads.status(track.id));
+
     resp.context_menu(|ui| track_menu(ui, track, liked, ctx, action));
 
     if let Some(url) = url {
         want.push(url);
     }
+    ui.set_opacity(opacity);
     resp
+}
+
+/// The small mark of a song's download beside its length.
+fn download_mark(ui: &egui::Ui, center: egui::Pos2, status: Option<crate::download::Status>) {
+    use crate::download::Status;
+    let painter = ui.painter();
+    match status {
+        None => {}
+        Some(Status::Saved) => ui::paint_icon(painter, center, icons::ARROW_CIRCLE_DOWN, 13.0, accent(), ui::fill_family()),
+        Some(Status::Queued) => ui::paint_icon(painter, center, icons::CLOCK, 12.0, TEXT_DIM, egui::FontFamily::Proportional),
+        Some(Status::Loading(f)) => {
+            painter.circle_stroke(center, 5.5, egui::Stroke::new(1.5_f32, ui::with_alpha(TEXT_DIM, 90)));
+            let n = 24;
+            let points: Vec<egui::Pos2> = (0..=n)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * f.clamp(0.02, 1.0) * i as f32 / n as f32;
+                    center + 5.5 * egui::vec2(a.cos(), a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, egui::Stroke::new(1.8_f32, accent())));
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        Some(Status::Failed(why)) => {
+            ui::paint_icon(painter, center, icons::WARNING_CIRCLE, 13.0, ui::DANGER, egui::FontFamily::Proportional);
+            let rect = egui::Rect::from_center_size(center, egui::vec2(16.0, 16.0));
+            ui.interact(rect, ui.id().with(("dl_failed", center.x as i32, center.y as i32)), egui::Sense::hover()).on_hover_text(format!("Download failed: {why}"));
+        }
+    }
 }
 
 /// Artist names as individual links; returns the artist that was clicked.

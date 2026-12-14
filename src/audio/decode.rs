@@ -13,13 +13,69 @@ use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 use super::stream::{Plan, StreamReader, Stopper};
 use crate::manifest::Source;
+
+/// A saved song that cannot be read (changed on disk, or another installation's).
+#[derive(Debug)]
+pub struct Damaged(pub String);
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Damaged {}
+
+/// A saved DASH song read from a later segment on: the initialisation segment, then the audio
+/// from `jump` on (as a stream would send it).
+struct Spliced {
+    inner: crate::download::crypto::Reader,
+    init_len: u64,
+    jump: u64,
+    pos: u64,
+}
+
+impl std::io::Read for Spliced {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Seek as _;
+        if self.pos < self.init_len {
+            let n = (self.init_len - self.pos).min(out.len() as u64) as usize;
+            self.inner.seek(std::io::SeekFrom::Start(self.pos))?;
+            let n = self.inner.read(&mut out[..n])?;
+            self.pos += n as u64;
+            if self.pos == self.init_len {
+                self.inner.seek(std::io::SeekFrom::Start(self.jump))?;
+            }
+            return Ok(n);
+        }
+        let n = self.inner.read(out)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Spliced {
+    fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "not seekable"))
+    }
+}
+
+impl MediaSource for Spliced {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        None
+    }
+}
 
 /// Frames the resampler takes at once.
 const CHUNK: usize = 1024;
@@ -156,25 +212,42 @@ impl Job {
         let began = std::time::Instant::now();
         let mut hint = Hint::new();
         // where the stream begins in the track, and how much to drop after that to reach start_at
-        let (reader, offset) = match source {
+        let file_hint = match codec {
+            Some(c) if c.starts_with("FLAC") => "flac",
+            Some(c) if c.starts_with("MP4A") || c.starts_with("AAC") => "m4a",
+            _ => "flac",
+        };
+        let (reader, offset): (Box<dyn MediaSource>, f64) = match source {
             Source::File(url) => {
-                hint.with_extension(match codec {
-                    Some(c) if c.starts_with("FLAC") => "flac",
-                    Some(c) if c.starts_with("MP4A") || c.starts_with("AAC") => "m4a",
-                    _ => "flac",
-                });
-                (self.open(Plan::File(url.clone()))?, 0.0)
+                hint.with_extension(file_hint);
+                (Box::new(self.open(Plan::File(url.clone()))?), 0.0)
             }
             Source::Segments { init, media, starts } => {
                 hint.with_extension("mp4");
                 // start at the segment that holds start_at
                 let k = starts.iter().rposition(|s| *s <= start_at).unwrap_or(0);
                 let urls = std::iter::once(init.clone()).chain(media[k..].iter().cloned()).collect();
-                (self.open(Plan::Sequence(urls))?, starts.get(k).copied().unwrap_or(0.0))
+                (Box::new(self.open(Plan::Sequence(urls))?), starts.get(k).copied().unwrap_or(0.0))
+            }
+            Source::Local(local) => {
+                let reader = crate::download::crypto::Reader::open(&local.path, &local.key, local.track_id).map_err(|e| anyhow!(Damaged(e.to_string())))?;
+                match &local.segments {
+                    None => {
+                        hint.with_extension(file_hint);
+                        (Box::new(reader), 0.0)
+                    }
+                    Some(seg) => {
+                        hint.with_extension("mp4");
+                        let k = seg.starts.iter().rposition(|s| *s <= start_at).unwrap_or(0);
+                        let jump = seg.offsets.get(k).copied().unwrap_or(seg.init_len);
+                        (Box::new(Spliced { inner: reader, init_len: seg.init_len, jump, pos: 0 }), seg.starts.get(k).copied().unwrap_or(0.0))
+                    }
+                }
             }
         };
         log::debug!("stream open after {:?}", began.elapsed());
-        let mss = MediaSourceStream::new(Box::new(reader), MediaSourceStreamOptions::default());
+        let seekable = reader.is_seekable();
+        let mss = MediaSourceStream::new(reader, MediaSourceStreamOptions::default());
         let probed = symphonia::default::get_probe()
             .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
             .map_err(|e| anyhow!("unknown stream format: {e}"))?;
@@ -189,7 +262,7 @@ impl Job {
         let rate = params.sample_rate.ok_or_else(|| anyhow!("stream without a sample rate"))?;
         let mut decoder = symphonia::default::get_codecs().make(params, &DecoderOptions::default()).map_err(|e| anyhow!("unsupported codec: {e}"))?;
         let duration = match (source, params.n_frames) {
-            (Source::File(_), Some(n)) if n > 0 => n as f64 / f64::from(rate),
+            (_, Some(n)) if n > 0 && seekable => n as f64 / f64::from(rate),
             _ => known_duration,
         };
 
@@ -197,7 +270,7 @@ impl Job {
         let mut skip: u64 = 0;
         let mut start = offset;
         if start_at - offset > 0.05 {
-            if matches!(source, Source::File(_)) {
+            if seekable {
                 let seeked = format
                     .seek(SeekMode::Accurate, SeekTo::Time { time: Time::from(start_at), track_id: Some(track.id) })
                     .map_err(|e| anyhow!("seeking failed: {e}"))?;
@@ -396,7 +469,7 @@ pub fn decode_some(source: Source, codec: Option<String>, start_at: f64, out_rat
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::sync::Arc;
 

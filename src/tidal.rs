@@ -1086,9 +1086,20 @@ impl TidalClient {
     /// Hi-res streams come as DASH, which the player can't read, so they are
     /// skipped (for good, once seen) in favour of lossless FLAC.
     pub async fn stream_info(&mut self, track_id: u64) -> Result<StreamInfo> {
+        let max = self.max_quality.load(Ordering::Relaxed);
+        self.stream_info_from(track_id, max).await
+    }
+
+    /// The stream of a song to save, in `quality` (TIDAL's name) or the next one there is.
+    pub async fn download_info(&mut self, track_id: u64, quality: &str) -> Result<StreamInfo> {
+        let max = QUALITIES.iter().position(|q| *q == quality).unwrap_or(0);
+        self.stream_info_from(track_id, max).await
+    }
+
+    async fn stream_info_from(&mut self, track_id: u64, max: usize) -> Result<StreamInfo> {
         let mut last = anyhow!("no stream available");
         // the chosen quality and below; the better ones only if none of those exists
-        let max = self.max_quality.load(Ordering::Relaxed).min(QUALITIES.len() - 1);
+        let max = max.min(QUALITIES.len() - 1);
         let order = QUALITIES[max..].iter().chain(QUALITIES[..max].iter().rev());
         for &quality in order {
             match self.stream_info_at(track_id, quality).await {
