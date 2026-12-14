@@ -15,7 +15,7 @@ serde_json = "1"
 base64 = "0.22"
 quick-xml = "0.41"
 dirs = "6"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "blocking"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "blocking", "http2"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs"] }
 
 eframe = { version = "0.31", default-features = false, features = [
@@ -28,14 +28,6 @@ egui = "0.31"
 egui-phosphor = { version = "0.9", features = ["regular", "bold", "fill"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
-rodio = { version = "0.22", default-features = false, features = [
-    "playback",
-    "flac",
-    "mp3",
-    "mp4",
-    "wav",
-    "vorbis",
-] }
 cpal = "0.17"
 
 discord-rich-presence = "1.1"
@@ -46,6 +38,9 @@ openh264 = "0.9"
 mp4 = "0.14"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 toml = "1.2.2"
+symphonia = { version = "0.5", default-features = false, features = ["flac", "isomp4", "aac", "pcm", "wav"] }
+rtrb = "0.4.1"
+rubato = "5.1.1"
 
 [profile.release]
 opt-level = 3

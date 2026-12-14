@@ -379,6 +379,29 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                 let (width, height) = img.dimensions();
                 let _ = ev.send(Ev::Image { url, width: width as usize, height: height as usize, rgba: img.into_raw() });
             }
+            // a link opens the first demo track (with a demo stream, it plays)
+            Cmd::OpenLink { show, .. } => {
+                if let Some(track) = catalog().album_tracks.first().and_then(|t| t.first()).cloned() {
+                    let _ = ev.send(Ev::Open(crate::net::Opened::Track(Box::new(track)), show));
+                }
+            }
+            // a local test stream (`OXYTIDE_DEMO_STREAM=http://127.0.0.1:…/file.flac`), to try
+            // playback without an account
+            Cmd::ResolveTrack { track_id, preload } => {
+                if let Ok(url) = std::env::var("OXYTIDE_DEMO_STREAM") {
+                    log::info!("demo stream for {track_id} (preload {preload})");
+                    let info = crate::model::StreamInfo {
+                        source: crate::manifest::Source::File(url),
+                        codec: None,
+                        audio_quality: Some("LOSSLESS".into()),
+                        bit_depth: Some(16),
+                        sample_rate: Some(44_100),
+                        replay_gain: None,
+                        peak: None,
+                    };
+                    let _ = ev.send(Ev::Stream { track_id, info, preload });
+                }
+            }
             _ => {}
         }
     }

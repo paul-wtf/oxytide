@@ -8,16 +8,14 @@
 //! * The look-ahead limiter keeps boosted material below full scale without
 //!   hard clipping; the analyser feeds the response graph in the UI.
 //!
-//! [`EqSource`] wraps any rodio [`Source`] and does all of this on the audio
-//! thread. [`EqShared`] is the lock-light bridge to the UI.
+//! [`EqChain`] does all of this in the output callback, on the mixed stereo signal, without
+//! allocating or waiting for a lock: the coefficients are designed by whoever changes the settings
+//! and picked up with `try_lock`. [`EqShared`] is the bridge to the UI.
 
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use rodio::source::{SeekError, Source};
-use rodio::{ChannelCount, Sample, SampleRate};
 use serde::{Deserialize, Serialize};
 
 pub const NUM_BANDS: usize = 10;
@@ -426,9 +424,32 @@ impl Filter {
 
 // ------------------------------------------------------------- shared state
 
+/// What the output callback needs of the settings, designed for one sample rate: plain values
+/// that are copied, never allocated.
+#[derive(Clone, Copy)]
+struct Target {
+    enabled: bool,
+    coeffs: [Coeffs; NUM_BANDS],
+    preamp: f64,
+}
+
+impl Target {
+    fn design(eq: &EqSettings, sample_rate: f32) -> Self {
+        let coeffs = std::array::from_fn(|i| {
+            if eq.enabled {
+                Coeffs::design(&eq.bands[i], f64::from(sample_rate))
+            } else {
+                Coeffs::IDENTITY
+            }
+        });
+        Self { enabled: eq.enabled, coeffs, preamp: db_to_lin(eq.total_preamp_db(sample_rate)) }
+    }
+}
+
 /// Runtime-shared EQ state: settings from the UI, meters and spectrum back.
 pub struct EqShared {
     settings: Mutex<EqSettings>,
+    target: Mutex<Target>,
     version: AtomicU32,
     sample_rate: AtomicU32,
     peak: AtomicU32,
@@ -438,10 +459,13 @@ pub struct EqShared {
 
 impl EqShared {
     pub fn new(eq: EqSettings) -> Arc<Self> {
+        let eq = eq.clamped();
+        let target = Target::design(&eq, 48_000.0);
         Arc::new(Self {
-            settings: Mutex::new(eq.clamped()),
+            settings: Mutex::new(eq),
+            target: Mutex::new(target),
             version: AtomicU32::new(1),
-            sample_rate: AtomicU32::new(44_100),
+            sample_rate: AtomicU32::new(48_000),
             peak: AtomicU32::new(0),
             reduction: AtomicU32::new(0),
             spectrum: Mutex::new([0.0; SPEC_BINS]),
@@ -451,6 +475,24 @@ impl EqShared {
     pub fn update(&self, eq: &EqSettings) {
         if let Ok(mut guard) = self.settings.lock() {
             *guard = eq.clone().clamped();
+        }
+        self.redesign();
+    }
+
+    /// The output runs at this rate now.
+    pub fn set_sample_rate(&self, rate: u32) {
+        self.sample_rate.store(rate, Ordering::Relaxed);
+        self.redesign();
+    }
+
+    fn redesign(&self) {
+        let rate = self.sample_rate();
+        let target = match self.settings.lock() {
+            Ok(eq) => Target::design(&eq, rate),
+            Err(_) => return,
+        };
+        if let Ok(mut guard) = self.target.lock() {
+            *guard = target;
         }
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -630,13 +672,6 @@ impl Limiter {
         }
     }
 
-    fn reset(&mut self) {
-        self.delay.fill(0.0);
-        self.req.fill(1.0);
-        self.mins.fill(1.0);
-        self.gain = 1.0;
-    }
-
     /// Process one frame in place (the output is delayed by `n - 1` frames).
     fn process(&mut self, frame: &mut [f32], active: bool) {
         let peak = frame.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
@@ -665,172 +700,103 @@ impl Limiter {
     }
 }
 
-// -------------------------------------------------------------------- source
+// --------------------------------------------------------------------- chain
 
 const RAMP_FRAMES: f64 = 384.0;
 
-/// A rodio source that applies the shared EQ chain to every frame.
-pub struct EqSource<S> {
-    inner: S,
-    channels: usize,
-    sample_rate: f32,
+/// The EQ, limiter, meters and analyser on the stereo output, run frame by frame in the output
+/// callback. Created (with all its buffers) outside of it.
+pub struct EqChain {
     shared: Arc<EqShared>,
     version: u32,
     check: u32,
-
-    /// `[channel][band]`
-    filters: Vec<Vec<Filter>>,
+    filters: [[Filter; NUM_BANDS]; 2],
     preamp: f64,
     preamp_step: f64,
     ramp_left: u32,
     limiter_active: bool,
-
     limiter: Limiter,
     analyzer: Analyzer,
-    frame: Vec<f32>,
-    out: Vec<f32>,
-    out_pos: usize,
-    drain_left: usize,
     meter_peak: f32,
     meter_hold: f32,
     meter_count: u32,
-    done: bool,
 }
 
-impl<S: Source> EqSource<S> {
-    pub fn new(inner: S, shared: Arc<EqShared>) -> Self {
-        let channels = (inner.channels().get() as usize).max(1);
-        let sample_rate = inner.sample_rate().get() as f32;
-        shared.sample_rate.store(sample_rate as u32, Ordering::Relaxed);
-
-        let eq = shared.settings.lock().map(|g| g.clone()).unwrap_or_default();
-        let limiter = Limiter::new(sample_rate, channels);
-        let drain = limiter.delay.len() / channels;
-        let mut source = Self {
-            inner,
-            channels,
-            sample_rate,
+impl EqChain {
+    pub fn new(shared: Arc<EqShared>, sample_rate: u32) -> Self {
+        shared.set_sample_rate(sample_rate);
+        let target = shared.target.lock().map(|t| *t).unwrap_or(Target { enabled: false, coeffs: [Coeffs::IDENTITY; NUM_BANDS], preamp: 1.0 });
+        let rate = sample_rate as f32;
+        Self {
             version: shared.version.load(Ordering::Acquire),
             shared,
             check: 0,
-            filters: Vec::new(),
-            preamp: 1.0,
+            // start directly at the configured state, no ramp on the first frame
+            filters: [std::array::from_fn(|i| Filter::new(target.coeffs[i])); 2],
+            preamp: target.preamp,
             preamp_step: 0.0,
             ramp_left: 0,
-            limiter_active: eq.enabled,
-            limiter,
-            analyzer: Analyzer::new(sample_rate),
-            frame: vec![0.0; channels],
-            out: vec![0.0; channels],
-            out_pos: channels,
-            drain_left: drain,
+            limiter_active: target.enabled,
+            limiter: Limiter::new(rate, 2),
+            analyzer: Analyzer::new(rate),
             meter_peak: 0.0,
             meter_hold: 0.0,
             meter_count: 0,
-            done: false,
-        };
-        // Start directly at the configured state — no ramp on the first frame.
-        source.filters = (0..channels)
-            .map(|_| {
-                eq.bands
-                    .iter()
-                    .map(|b| Filter::new(Coeffs::design(b, sample_rate as f64)))
-                    .collect()
-            })
-            .collect();
-        source.preamp = db_to_lin(eq.total_preamp_db(sample_rate));
-        source
+        }
     }
 
-    /// Pick up new settings from the UI thread and start a coefficient ramp.
+    /// Pick up new settings and ramp the coefficients towards them.
     fn refresh(&mut self) {
         let version = self.shared.version.load(Ordering::Acquire);
         if version == self.version {
             return;
         }
-        let Ok(eq) = self.shared.settings.try_lock().map(|g| g.clone()) else {
-            return; // contended: try again on the next check
-        };
+        // contended: try again on the next check
+        let Ok(target) = self.shared.target.try_lock().map(|t| *t) else { return };
         self.version = version;
-
-        let sr = self.sample_rate as f64;
         for channel in &mut self.filters {
-            for (filter, band) in channel.iter_mut().zip(eq.bands.iter()) {
-                let target = if eq.enabled {
-                    Coeffs::design(band, sr)
-                } else {
-                    Coeffs::IDENTITY
-                };
-                filter.retarget(target, RAMP_FRAMES);
+            for (filter, coeffs) in channel.iter_mut().zip(target.coeffs) {
+                filter.retarget(coeffs, RAMP_FRAMES);
             }
         }
-        let target = db_to_lin(eq.total_preamp_db(self.sample_rate));
-        self.preamp_step = (target - self.preamp) / RAMP_FRAMES;
+        self.preamp_step = (target.preamp - self.preamp) / RAMP_FRAMES;
         self.ramp_left = RAMP_FRAMES as u32;
-        self.limiter_active = eq.enabled;
+        self.limiter_active = target.enabled;
     }
 
-    /// Produce the next processed frame into `self.out`. Returns false at the end.
-    fn next_frame(&mut self) -> bool {
-        if self.done {
-            return false;
-        }
+    /// Process one stereo frame in place.
+    pub fn process(&mut self, frame: &mut [f32; 2]) {
         if self.check == 0 {
             self.refresh();
         }
         self.check = (self.check + 1) & 0xff;
 
-        // Pull one frame from the inner source.
-        let mut ended = false;
-        for c in 0..self.channels {
-            match self.inner.next() {
-                Some(s) => self.frame[c] = s,
-                None => {
-                    if c == 0 {
-                        ended = true;
-                    }
-                    self.frame[c] = 0.0;
-                }
-            }
-        }
-        if ended {
-            if self.drain_left == 0 {
-                self.done = true;
-                return false;
-            }
-            self.drain_left -= 1;
-        }
-
-        // Equaliser.
         let ramping = self.ramp_left > 0;
         if ramping {
             self.preamp += self.preamp_step;
             self.ramp_left -= 1;
         }
         let preamp = self.preamp;
-        for (c, bands) in self.filters.iter_mut().enumerate() {
-            let mut x = self.frame[c] as f64 * preamp;
+        for (sample, bands) in frame.iter_mut().zip(self.filters.iter_mut()) {
+            let mut x = f64::from(*sample) * preamp;
             for filter in bands.iter_mut() {
                 if ramping {
                     filter.advance();
                 }
                 x = filter.process(x);
             }
-            self.frame[c] = x as f32;
+            *sample = x as f32;
         }
 
-        // Limiter (delays the frame by a couple of milliseconds).
-        self.limiter.process(&mut self.frame, self.limiter_active);
+        // the limiter delays the frame by a couple of milliseconds
+        self.limiter.process(frame, self.limiter_active);
 
-        // Metering and analysis.
         let mut peak = 0.0_f32;
-        let mut mono = 0.0_f32;
-        for s in &mut self.frame {
+        for s in frame.iter_mut() {
             *s = s.clamp(-1.0, 1.0);
             peak = peak.max(s.abs());
-            mono += *s;
         }
-        self.analyzer.push(mono / self.channels as f32, &self.shared);
+        self.analyzer.push(f32::midpoint(frame[0], frame[1]), &self.shared);
         self.meter_peak = self.meter_peak.max(peak);
         self.meter_count += 1;
         if self.meter_count >= 1024 {
@@ -841,61 +807,11 @@ impl<S: Source> EqSource<S> {
             self.meter_peak = 0.0;
             self.meter_count = 0;
         }
-
-        std::mem::swap(&mut self.frame, &mut self.out);
-        self.out_pos = 0;
-        true
     }
 }
 
 fn db_to_lin(db: f32) -> f64 {
-    10f64.powf(db as f64 / 20.0)
-}
-
-impl<S: Source> Iterator for EqSource<S> {
-    type Item = Sample;
-
-    fn next(&mut self) -> Option<Sample> {
-        if self.out_pos >= self.channels && !self.next_frame() {
-            return None;
-        }
-        let sample = self.out[self.out_pos];
-        self.out_pos += 1;
-        Some(sample)
-    }
-}
-
-impl<S: Source> Source for EqSource<S> {
-    fn current_span_len(&self) -> Option<usize> {
-        self.inner.current_span_len()
-    }
-
-    fn channels(&self) -> ChannelCount {
-        self.inner.channels()
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        self.inner.sample_rate()
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        self.inner.total_duration()
-    }
-
-    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.inner.try_seek(pos)?;
-        for channel in &mut self.filters {
-            for filter in channel {
-                filter.z1 = 0.0;
-                filter.z2 = 0.0;
-            }
-        }
-        self.limiter.reset();
-        self.out_pos = self.channels;
-        self.done = false;
-        self.drain_left = self.limiter.delay.len() / self.channels;
-        Ok(())
-    }
+    10f64.powf(f64::from(db) / 20.0)
 }
 
 #[cfg(test)]

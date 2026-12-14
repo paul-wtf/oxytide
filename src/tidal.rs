@@ -1359,6 +1359,7 @@ mod live {
     #[test]
     #[ignore]
     fn live_hires_dash() {
+        let _ = env_logger::builder().is_test(true).format_timestamp_millis().try_init();
         let cfg = crate::config::Settings::load();
         let tokens = Tokens {
             access_token: cfg.access_token.clone(),
@@ -1375,19 +1376,27 @@ mod live {
             for track in favs.iter().take(25) {
                 let Ok(info) = c.stream_info_at(track.id, "HI_RES_LOSSLESS").await else { continue };
                 println!("{}: {:?} codec {:?} {:?} bit {:?} Hz", track.id, info.audio_quality, info.codec, info.bit_depth, info.sample_rate);
-                let crate::manifest::Source::Segments { init, media } = &info.source else { continue };
+                let crate::manifest::Source::Segments { init, media, .. } = &info.source else { continue };
                 println!("  DASH: {} segments", media.len());
-                let http = c.http();
-                let mut bytes = http.get(init).send().await.unwrap().bytes().await.unwrap().to_vec();
-                for url in media.iter().take(3) {
-                    bytes.extend(http.get(url).send().await.unwrap().bytes().await.unwrap());
+                let (ready, pcm) = crate::audio::decode_some(info.source.clone(), info.codec.clone(), 0.0, 48_000, 200_000).unwrap();
+                let samples = pcm.len();
+                println!("  decoded {samples} samples, {:.1} s long; from 60 s:", ready.duration);
+                let (ready, pcm) = crate::audio::decode_some(info.source.clone(), info.codec.clone(), 60.0, 48_000, 48_000).unwrap();
+                println!("  began at {:.2} s, {} samples", ready.start, pcm.len());
+                assert!(pcm.len() == 96_000 && (ready.start - 60.0).abs() < 0.1);
+                // the same track as one FLAC file, and in AAC
+                for quality in ["LOSSLESS", "HIGH"] {
+                    let info = c.stream_info_at(track.id, quality).await.unwrap();
+                    let kind = if matches!(info.source, crate::manifest::Source::File(_)) { "file" } else { "segments" };
+                    let t = std::time::Instant::now();
+                    let (ready, pcm) = crate::audio::decode_some(info.source.clone(), info.codec.clone(), 0.0, 48_000, 4800).unwrap();
+                    let first = t.elapsed();
+                    let t = std::time::Instant::now();
+                    let (seeked, _) = crate::audio::decode_some(info.source.clone(), info.codec.clone(), 120.0, 48_000, 4800).unwrap();
+                    println!("  {quality} ({kind}, {:?}): {:.1} s, first 100 ms after {first:?}, seek to {:.2} s after {:?}", info.codec, ready.duration, seeked.start, t.elapsed());
+                    assert_eq!(pcm.len(), 9600);
+                    assert!((seeked.start - 120.0).abs() < 0.1);
                 }
-                println!("  fetched {} bytes", bytes.len());
-                let decoder = rodio::Decoder::new(std::io::Cursor::new(bytes)).unwrap();
-                use rodio::Source as _;
-                let (rate, channels) = (decoder.sample_rate(), decoder.channels());
-                let samples = decoder.take(200_000).count();
-                println!("  decoded {samples} samples at {rate} Hz, {channels} channels");
                 assert!(samples > 100_000);
                 return;
             }

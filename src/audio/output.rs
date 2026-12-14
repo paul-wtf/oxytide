@@ -1,0 +1,377 @@
+//! The sound card side: one cpal output stream whose callback mixes the decks.
+//!
+//! The callback runs on the system's real-time audio thread. It must never allocate, free, lock
+//! (other than `try_lock`) or touch files: commands come in and events go out through wait-free
+//! ring buffers, and a deck it is done with is handed back to the engine to be dropped there.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use anyhow::{anyhow, Context, Result};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+use crate::eq::{EqChain, EqShared};
+use crate::transition::equal_power;
+
+/// One deck as the mixer sees it.
+pub struct Slot {
+    pub id: u64,
+    pub ring: rtrb::Consumer<f32>,
+    /// Frames taken from the ring (= heard), for the deck's position.
+    pub played: Arc<AtomicU64>,
+    /// The decoder has put every frame into the ring.
+    pub finished: Arc<crate::audio::decode::Status>,
+    /// Loudness normalisation factor of the track (1 = as mastered).
+    pub level: f32,
+    fade: Fade,
+}
+
+impl Slot {
+    pub fn new(id: u64, ring: rtrb::Consumer<f32>, played: Arc<AtomicU64>, finished: Arc<crate::audio::decode::Status>, level: f32) -> Self {
+        Self { id, ring, played, finished, level, fade: Fade::None }
+    }
+
+    fn gain(&mut self) -> f32 {
+        match &mut self.fade {
+            Fade::None => 1.0,
+            Fade::In { at, len } | Fade::Out { at, len } => {
+                let p = *at as f32 / (*len).max(1) as f32;
+                *at = (*at + 1).min(*len);
+                let (out, inn) = equal_power(p);
+                if matches!(self.fade, Fade::In { .. }) { inn } else { out }
+            }
+        }
+    }
+
+    fn faded_out(&self) -> bool {
+        matches!(self.fade, Fade::Out { at, len } if at >= len)
+    }
+
+    /// Everything decoded has been heard.
+    fn drained(&self) -> bool {
+        self.ring.is_empty() && self.finished.finished()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Fade {
+    None,
+    In { at: u32, len: u32 },
+    Out { at: u32, len: u32 },
+}
+
+pub enum MixCmd {
+    /// Play this deck now, instead of the current one (a queued deck stays).
+    Start(Slot),
+    /// The deck that follows the current one, without a gap, when that ends.
+    Queue(Slot),
+    /// Forget the queued deck.
+    Unqueue,
+    /// Once the current deck has played `at` frames, fade into the queued one over `frames`.
+    Crossfade { at: u64, frames: u32 },
+    /// Stop all decks.
+    Clear,
+    Pause(bool),
+    /// Change a deck's normalisation factor.
+    Level { id: u64, level: f32 },
+}
+
+pub enum MixEv {
+    /// The queued deck took over (at the end of the current one, or by a crossfade).
+    Switched { id: u64, fade: bool },
+    /// The current deck has ended and nothing followed.
+    Ended { id: u64 },
+    /// A deck the mixer no longer needs, to be dropped outside the callback.
+    Done(Slot),
+}
+
+/// Fade-out and fade-in on pause and play, so neither clicks.
+const PAUSE_RAMP: f32 = 1.0 / 480.0;
+
+struct Mixer {
+    cmds: rtrb::Consumer<MixCmd>,
+    events: rtrb::Producer<MixEv>,
+    current: Option<Slot>,
+    queued: Option<Slot>,
+    fading: Option<Slot>,
+    /// Decks to hand back once there is room in the event ring.
+    spare: [Option<Slot>; 4],
+    crossfade: Option<(u64, u32)>,
+    paused: bool,
+    pause_gain: f32,
+    volume: Arc<AtomicU32>,
+    /// Until the stream is routed to the chosen device, nothing is played.
+    gate: Arc<AtomicBool>,
+    eq: EqChain,
+    /// Frames of the current deck taken in this callback (published at its end).
+    taken: u64,
+}
+
+impl Mixer {
+    fn retire(&mut self, slot: Slot) {
+        match self.events.push(MixEv::Done(slot)) {
+            Ok(()) => {}
+            Err(rtrb::PushError::Full(MixEv::Done(slot))) => {
+                if let Some(free) = self.spare.iter_mut().find(|s| s.is_none()) {
+                    *free = Some(slot);
+                } else {
+                    // nowhere to put it: keeping it is better than freeing memory here
+                    std::mem::forget(slot);
+                }
+            }
+            Err(rtrb::PushError::Full(_)) => {}
+        }
+    }
+
+    fn emit(&mut self, ev: MixEv) {
+        let _ = self.events.push(ev);
+    }
+
+    fn publish(&mut self) {
+        if let Some(cur) = &self.current {
+            cur.played.fetch_add(self.taken, Ordering::Relaxed);
+        }
+        self.taken = 0;
+    }
+
+    fn commands(&mut self) {
+        for i in 0..self.spare.len() {
+            if let Some(slot) = self.spare[i].take() {
+                self.retire(slot);
+            }
+        }
+        while let Ok(cmd) = self.cmds.pop() {
+            match cmd {
+                MixCmd::Start(slot) => {
+                    self.publish();
+                    self.crossfade = None;
+                    if let Some(old) = self.current.replace(slot) {
+                        self.retire(old);
+                    }
+                    if let Some(old) = self.fading.take() {
+                        self.retire(old);
+                    }
+                }
+                MixCmd::Queue(slot) => {
+                    if let Some(old) = self.queued.replace(slot) {
+                        self.retire(old);
+                    }
+                }
+                MixCmd::Unqueue => {
+                    self.crossfade = None;
+                    if let Some(old) = self.queued.take() {
+                        self.retire(old);
+                    }
+                }
+                MixCmd::Crossfade { at, frames } => self.crossfade = Some((at, frames)),
+                MixCmd::Clear => {
+                    self.publish();
+                    self.crossfade = None;
+                    for slot in [self.current.take(), self.queued.take(), self.fading.take()].into_iter().flatten() {
+                        self.retire(slot);
+                    }
+                }
+                MixCmd::Pause(p) => self.paused = p,
+                MixCmd::Level { id, level } => {
+                    for slot in [&mut self.current, &mut self.queued, &mut self.fading].into_iter().flatten() {
+                        if slot.id == id {
+                            slot.level = level;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The queued deck takes over.
+    fn switch(&mut self, fade_frames: u32) {
+        self.publish();
+        let Some(mut next) = self.queued.take() else { return };
+        let fade = fade_frames > 0;
+        if fade {
+            next.fade = Fade::In { at: 0, len: fade_frames };
+        }
+        let id = next.id;
+        if let Some(mut old) = self.current.replace(next) {
+            if fade {
+                old.fade = Fade::Out { at: 0, len: fade_frames };
+                if let Some(older) = self.fading.replace(old) {
+                    self.retire(older);
+                }
+            } else {
+                self.retire(old);
+            }
+        }
+        self.emit(MixEv::Switched { id, fade });
+    }
+
+    /// One output frame.
+    fn frame(&mut self) -> [f32; 2] {
+        let mut mix = [0.0f32; 2];
+        let target = if self.paused || !self.gate.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
+        if self.pause_gain != target {
+            self.pause_gain = if self.pause_gain < target { (self.pause_gain + PAUSE_RAMP).min(target) } else { (self.pause_gain - PAUSE_RAMP).max(target) };
+        }
+        if self.pause_gain == 0.0 && target == 0.0 {
+            // paused: nothing is taken from the decks
+            return mix;
+        }
+        // a planned crossfade begins on its exact frame
+        if let (Some((at, frames)), Some(cur)) = (self.crossfade, &self.current) {
+            if cur.played.load(Ordering::Relaxed) + self.taken >= at && self.queued.is_some() {
+                self.crossfade = None;
+                self.switch(frames);
+            }
+        }
+        // the current deck ran out: the queued one follows without a gap
+        if self.current.as_ref().is_some_and(Slot::drained) {
+            if self.queued.is_some() {
+                self.crossfade = None;
+                self.switch(0);
+            } else if let Some(cur) = self.current.take() {
+                self.publish_slot(&cur);
+                self.emit(MixEv::Ended { id: cur.id });
+                self.retire(cur);
+            }
+        }
+        if let Some(cur) = &mut self.current {
+            if cur.ring.slots() >= 2 {
+                let g = cur.gain() * cur.level;
+                mix[0] += cur.ring.pop().unwrap_or(0.0) * g;
+                mix[1] += cur.ring.pop().unwrap_or(0.0) * g;
+                self.taken += 1;
+            }
+        }
+        if let Some(old) = &mut self.fading {
+            if old.ring.slots() >= 2 && !old.faded_out() {
+                let g = old.gain() * old.level;
+                mix[0] += old.ring.pop().unwrap_or(0.0) * g;
+                mix[1] += old.ring.pop().unwrap_or(0.0) * g;
+                old.played.fetch_add(1, Ordering::Relaxed);
+            }
+            if old.faded_out() || old.drained() {
+                if let Some(old) = self.fading.take() {
+                    self.retire(old);
+                }
+            }
+        }
+        let volume = f32::from_bits(self.volume.load(Ordering::Relaxed)) * self.pause_gain;
+        mix[0] *= volume;
+        mix[1] *= volume;
+        self.eq.process(&mut mix);
+        mix
+    }
+
+    fn publish_slot(&mut self, slot: &Slot) {
+        slot.played.fetch_add(self.taken, Ordering::Relaxed);
+        self.taken = 0;
+    }
+}
+
+/// The open output: dropping it closes the stream.
+pub struct Output {
+    _stream: cpal::Stream,
+    pub rate: u32,
+    pub cmds: rtrb::Producer<MixCmd>,
+    pub events: rtrb::Consumer<MixEv>,
+    pub volume: Arc<AtomicU32>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only moving streams between sinks closes it"))]
+    pub gate: Arc<AtomicBool>,
+    /// The stream broke (device gone): open it again.
+    pub broken: Arc<AtomicBool>,
+}
+
+impl Output {
+    pub fn open(device: &cpal::Device, volume: f32, eq: &Arc<EqShared>) -> Result<Self> {
+        let supported = device.default_output_config().context("asking the device for its format")?;
+        let config: cpal::StreamConfig = supported.config();
+        let rate = config.sample_rate;
+        let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(64);
+        let (ev_tx, ev_rx) = rtrb::RingBuffer::new(64);
+        let volume = Arc::new(AtomicU32::new(volume.to_bits()));
+        let gate = Arc::new(AtomicBool::new(true));
+        let broken = Arc::new(AtomicBool::new(false));
+        let mixer = Mixer {
+            cmds: cmd_rx,
+            events: ev_tx,
+            current: None,
+            queued: None,
+            fading: None,
+            spare: [None, None, None, None],
+            crossfade: None,
+            paused: false,
+            pause_gain: 0.0,
+            volume: volume.clone(),
+            gate: gate.clone(),
+            eq: EqChain::new(eq.clone(), rate),
+            taken: 0,
+        };
+        let channels = usize::from(config.channels).max(1);
+        let stream = match supported.sample_format() {
+            cpal::SampleFormat::F32 => build::<f32>(device, &config, channels, mixer, broken.clone()),
+            cpal::SampleFormat::I16 => build::<i16>(device, &config, channels, mixer, broken.clone()),
+            cpal::SampleFormat::I32 => build::<i32>(device, &config, channels, mixer, broken.clone()),
+            cpal::SampleFormat::U16 => build::<u16>(device, &config, channels, mixer, broken.clone()),
+            other => return Err(anyhow!("the device wants samples as {other}, which is not supported")),
+        }?;
+        stream.play().context("starting the output stream")?;
+        Ok(Self { _stream: stream, rate, cmds: cmd_tx, events: ev_rx, volume, gate, broken })
+    }
+
+    pub fn send(&mut self, cmd: MixCmd) {
+        // the ring holds 64 commands and the callback takes them every few milliseconds
+        if self.cmds.push(cmd).is_err() {
+            log::warn!("audio output is not taking commands");
+        }
+    }
+}
+
+fn build<T>(device: &cpal::Device, config: &cpal::StreamConfig, channels: usize, mut mixer: Mixer, broken: Arc<AtomicBool>) -> Result<cpal::Stream>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    device
+        .build_output_stream(
+            config,
+            move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+                mixer.commands();
+                for frame in out.chunks_exact_mut(channels) {
+                    let [l, r] = mixer.frame();
+                    if channels == 1 {
+                        frame[0] = T::from_sample(f32::midpoint(l, r));
+                    } else {
+                        frame[0] = T::from_sample(l);
+                        frame[1] = T::from_sample(r);
+                        for s in &mut frame[2..] {
+                            *s = T::from_sample(0.0);
+                        }
+                    }
+                }
+                mixer.publish();
+            },
+            move |e| {
+                log::warn!("audio output error: {e}");
+                if matches!(e, cpal::StreamError::DeviceNotAvailable) {
+                    broken.store(true, Ordering::Relaxed);
+                    crate::wake::wake();
+                }
+            },
+            None,
+        )
+        .context("opening the output stream")
+}
+
+/// The device to open for a setting: `cpal:<name>` is a device cpal lists by that name; anything
+/// else (a PipeWire/PulseAudio sink, or empty for the default) opens the default device, which is
+/// then moved to the sink (see `route`).
+pub fn device(name: &str) -> Result<cpal::Device> {
+    let host = cpal::default_host();
+    let found = match name.strip_prefix(super::CPAL_PREFIX) {
+        Some(cpal_name) => host
+            .output_devices()
+            .ok()
+            .and_then(|mut devices| devices.find(|d| d.description().is_ok_and(|s| s.to_string() == cpal_name))),
+        None => None,
+    };
+    found.or_else(|| host.default_output_device()).ok_or_else(|| anyhow!("no output device found"))
+}

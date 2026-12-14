@@ -285,7 +285,7 @@ pub struct ArtistPage {
 
 /// Resolved stream information for a track.
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code, reason = "codec and format are for the streaming engine to come")]
+#[allow(dead_code, reason = "bit depth and sample rate are not shown yet")]
 pub struct StreamInfo {
     pub source: crate::manifest::Source,
     pub codec: Option<String>,

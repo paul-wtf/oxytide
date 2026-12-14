@@ -84,8 +84,9 @@ pub fn body_blocking(resp: reqwest::blocking::Response, max: usize) -> Result<Ve
     Ok(out)
 }
 
-/// `text` with the query of every web address in it cut off: signed stream addresses carry their
-/// access token there, and error messages (which end up in the log and on screen) quote them.
+/// `text` with every web address in it cut down to its host: signed stream addresses carry their
+/// access token in the query or the path, and error messages (which end up in the log and on
+/// screen) quote them.
 pub fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -94,12 +95,12 @@ pub fn redact(text: &str) -> String {
         let url = &rest[start..];
         let end = url.find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | ',')).unwrap_or(url.len());
         let (address, after) = url.split_at(end);
-        match address.find(['?', '#']) {
-            Some(q) => {
-                out.push_str(&address[..q]);
-                out.push_str("?…");
-            }
-            None => out.push_str(address),
+        // scheme and host only: signed stream addresses carry tokens in the path, too
+        let scheme_end = address.find("://").map_or(0, |i| i + 3);
+        let host_end = address[scheme_end..].find(['/', '?', '#']).map_or(address.len(), |i| scheme_end + i);
+        out.push_str(&address[..host_end]);
+        if host_end < address.len() {
+            out.push_str("/…");
         }
         rest = after;
     }
@@ -117,14 +118,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn queries_of_addresses_are_cut_from_messages() {
+    fn addresses_are_cut_to_their_host_in_messages() {
         assert_eq!(
             redact("error sending request for url (https://sp.audio.tidal.com/x/1.mp4?token=SECRET&e=1): timed out"),
-            "error sending request for url (https://sp.audio.tidal.com/x/1.mp4?…): timed out"
+            "error sending request for url (https://sp.audio.tidal.com/…): timed out"
         );
-        assert_eq!(redact("a http://h/p?q=1 and https://k/l b"), "a http://h/p?… and https://k/l b");
+        assert_eq!(redact("a http://h/p?q=1 and https://k b"), "a http://h/… and https://k b");
+        assert_eq!(redact("https://sp-ad-fa.audio.tidal.com/mediatracks/GigIAxSECRETTOKEN/0.mp4"), "https://sp-ad-fa.audio.tidal.com/…");
         assert_eq!(redact("no address"), "no address");
-        assert_eq!(redact("https://h/p#frag"), "https://h/p?…");
+        assert_eq!(redact("https://h?x"), "https://h/…");
     }
 
     #[test]

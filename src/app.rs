@@ -716,6 +716,7 @@ impl App {
                                 self.audio.send(AudioCmd::Preload {
                                     loudness: crate::audio::Loudness::from_stream(&info),
                                     source: info.source,
+                                    codec: info.codec,
                                     track: Box::new(track),
                                     quality: info.audio_quality.unwrap_or_default(),
                                 });
@@ -731,6 +732,7 @@ impl App {
                         self.audio.send(AudioCmd::Load {
                             loudness: crate::audio::Loudness::from_stream(&info),
                             source: info.source,
+                            codec: info.codec.clone(),
                             track: Box::new(track.clone()),
                             play: self.autoplay,
                             quality: quality.clone(),
