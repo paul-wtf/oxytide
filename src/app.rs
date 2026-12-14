@@ -3857,7 +3857,6 @@ impl App {
             self.lyrics_view.set(id, &lyrics.synced, self.duration);
         }
         let time = self.lyric_time();
-        self.lyrics_view.glow = self.cfg.lyric_glow;
         self.lyrics_view.depth = self.cfg.lyric_depth;
         self.lyrics_view.show(ui, time, self.playing && !self.finished)
     }
@@ -4235,11 +4234,6 @@ impl App {
                 ui.label(RichText::new("With a crossfade, the transition takes as long as the crossfade.").size(12.5).color(TEXT_DIM));
 
                 settings_group(ui, "Lyrics");
-                let mut v = self.cfg.lyric_glow;
-                if toggle_row(ui, &mut v, "Glowing word", "The word being sung gets a soft glow.") {
-                    self.cfg.lyric_glow = v;
-                    self.touch();
-                }
                 let mut v = self.cfg.lyric_depth;
                 if toggle_row(ui, &mut v, "Depth blur", "Lines far from the sung one go softly out of focus.") {
                     self.cfg.lyric_depth = v;

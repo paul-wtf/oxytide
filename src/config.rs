@@ -49,8 +49,6 @@ pub struct Settings {
     pub fluid_backdrop: bool,
     /// Shifts the lyrics against the music (milliseconds, + = later), for latency of speakers or Bluetooth.
     pub lyric_offset_ms: i32,
-    /// The sung word glows.
-    pub lyric_glow: bool,
     /// Lines far from the sung one are softly blurred.
     pub lyric_depth: bool,
     /// How the next cover takes over in the full-screen player.
@@ -150,7 +148,6 @@ impl Default for Settings {
             cover_holo: true,
             fluid_backdrop: false,
             lyric_offset_ms: 0,
-            lyric_glow: true,
             lyric_depth: true,
             cover_effect: Default::default(),
             overlay: false,
