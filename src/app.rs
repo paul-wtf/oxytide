@@ -9,7 +9,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Color32, RichText, TextureHandle};
 
-use crate::audiocache;
 use crate::audio::{Audio, AudioCmd, AudioEv, OutputDevice};
 use crate::config::{RepeatMode, Settings};
 use crate::system::{NowPlaying, SysEvent, System};
@@ -282,7 +281,6 @@ pub struct App {
     /// When the playing position was last written to the settings.
     position_saved: Instant,
     /// What the song cache takes on disk, and when that was measured.
-    cache_size: Measured,
     /// All caches together, for the System page.
     cache_total: Measured,
     /// Start the song that is being loaded as soon as it is ready (a pause meanwhile clears this).
@@ -407,7 +405,6 @@ impl App {
         net.send(Cmd::SetQuality(cfg.stream_quality.api().to_string()));
         let eq_shared = EqShared::new(cfg.eq.clone());
         let audio = Audio::spawn(cfg.volume, cfg.output_device.clone(), eq_shared.clone(), cfg.transition(), cfg.normalize);
-        audiocache::configure(cfg.cache_audio, (cfg.cache_limit_gb.clamp(0.1, 100.0) as f64 * 1e9) as u64);
         let discord = Discord::spawn(cfg.discord);
         discord.send(DiscordCmd::KeepWhenPaused(cfg.discord_when_paused));
         discord.send(DiscordCmd::SetFormat(cfg.discord_format.clone()));
@@ -477,7 +474,6 @@ impl App {
             resume: None,
             start_seek: None,
             position_saved: Instant::now(),
-            cache_size: Measured::default(),
             cache_total: Measured::default(),
             autoplay: true,
             scrub: 0.0,
@@ -953,14 +949,6 @@ impl App {
                         position: self.position,
                     });
                 }
-                AudioEv::CacheMiss { track_id, preload } => {
-                    // not in the cache after all: fetch it from TIDAL as usual
-                    if !preload && self.loading == Some(track_id) {
-                        self.net.send(Cmd::ResolveTrack { track_id, preload: false });
-                    } else if preload && self.preload.is_some_and(|(_, _, id)| id == track_id) {
-                        self.net.send(Cmd::ResolveTrack { track_id, preload: true });
-                    }
-                }
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
                 AudioEv::Ended => {
                     if self.loading.is_none() {
@@ -1213,19 +1201,10 @@ impl App {
         self.loading = Some(track.id);
         // the old song must not play on while the new one loads
         self.audio.send(AudioCmd::Halt);
-        if audiocache::enabled() && audiocache::global().is_some_and(|c| c.has(track.id)) {
-            // played before: straight from the disk
-            self.audio.send(AudioCmd::LoadCached {
-                track: Box::new(track.clone()),
-                play: true,
-                start_at: self.start_seek.unwrap_or(0.0),
-            });
-        } else {
-            self.net.send(Cmd::ResolveTrack {
-                track_id: track.id,
-                preload: false,
-            });
-        }
+        self.net.send(Cmd::ResolveTrack {
+            track_id: track.id,
+            preload: false,
+        });
     }
 
     /// Tell Discord about a track. Its texts can use the kind of release, the year and the track
@@ -1382,14 +1361,10 @@ impl App {
             return;
         }
         self.preload = want;
-        let cached = audiocache::enabled() && audiocache::global().is_some_and(|c| c.has(id));
-        match (cached, want.and_then(|(idx, _, _)| self.queue.get(idx).cloned())) {
-            (true, Some(track)) => self.audio.send(AudioCmd::PreloadCached { track: Box::new(track) }),
-            _ => self.net.send(Cmd::ResolveTrack {
-                track_id: id,
-                preload: true,
-            }),
-        }
+        self.net.send(Cmd::ResolveTrack {
+            track_id: id,
+            preload: true,
+        });
     }
 
     fn advance(&mut self, auto: bool) {
@@ -4202,8 +4177,6 @@ impl App {
                 ui.add_space(10.0);
                 self.transition_settings(ui);
                 ui.add_space(10.0);
-                self.cache_settings(ui);
-                ui.add_space(10.0);
                 settings_label(ui, "Keyboard shortcuts");
                 // each entry: alternatives separated by " / ", keys within one by "+"
                 egui::Grid::new("shortcuts").num_columns(2).spacing([28.0, 8.0]).show(ui, |ui| {
@@ -4856,53 +4829,13 @@ impl App {
         }
     }
 
-    /// The song cache: on/off, how big it may get, what it takes now.
-    fn cache_settings(&mut self, ui: &mut egui::Ui) {
-        settings_label(ui, "Song cache");
-        let mut on = self.cfg.cache_audio;
-        if ui::checkbox(ui, &mut on, "Keep the songs you play on disk").changed() {
-            self.cfg.cache_audio = on;
-            self.apply_cache_settings();
-        }
-        ui.label(
-            RichText::new(
-                "A song you have played starts at once next time, without asking TIDAL again, and plays without a connection. \
-                 The songs used longest ago are removed when the cache is full.",
-            )
-            .size(12.5)
-            .color(TEXT_DIM),
-        );
-        if self.cfg.cache_audio {
-            ui.add_space(6.0);
-            ui.spacing_mut().slider_width = 260.0;
-            let mut gb = self.cfg.cache_limit_gb;
-            if ui.add(egui::Slider::new(&mut gb, 0.5..=20.0).suffix(" GB").fixed_decimals(1)).changed() {
-                self.cfg.cache_limit_gb = gb;
-                self.apply_cache_settings();
-            }
-        }
-        // what it takes now (measured every few seconds while this page is open)
-        let size = self.cache_size.get(|| audiocache::global().map_or(0, |c| c.size()));
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Using {}", human_bytes(size))).color(TEXT_DIM));
-            if size > 0 && action_button(ui, icons::TRASH, "Clear cache", false).clicked() {
-                if let Some(cache) = audiocache::global() {
-                    cache.clear();
-                }
-                self.cache_size.reset();
-            }
-        });
-        ui.ctx().request_repaint_after(Duration::from_secs(3));
-    }
-
     /// Everything that is kept on disk to start fast, with one button to throw it all away.
     fn cache_overview(&mut self, ui: &mut egui::Ui) {
         settings_label(ui, "Cache");
         let total = self.cache_total.get(crate::cache::total_size);
         ui.label(
             RichText::new(format!(
-                "Songs, covers and lists that Oxytide keeps to start fast: {}. Nothing in it is needed; it is made again as you listen.",
+                "Covers and lists that Oxytide keeps to start fast: {}. Nothing in it is needed; it is made again as you listen.",
                 human_bytes(total)
             ))
             .size(12.5)
@@ -4912,7 +4845,6 @@ impl App {
         if action_button(ui, icons::TRASH, "Clear all caches", false).clicked() {
             crate::cache::clear_all();
             self.cache_total.reset();
-            self.cache_size.reset();
             // what was shown from the cache is loaded again
             self.textures.clear();
             self.requested.clear();
@@ -4921,20 +4853,6 @@ impl App {
             self.toast("Cache cleared".into());
         }
         ui.ctx().request_repaint_after(Duration::from_secs(3));
-    }
-
-    fn apply_cache_settings(&mut self) {
-        let limit = (self.cfg.cache_limit_gb.clamp(0.1, 100.0) as f64 * 1e9) as u64;
-        audiocache::configure(self.cfg.cache_audio, limit);
-        if self.cfg.cache_audio {
-            // a smaller limit takes effect right away
-            std::thread::spawn(|| {
-                if let Some(cache) = audiocache::global() {
-                    cache.prune_to_limit();
-                }
-            });
-        }
-        self.touch();
     }
 
     fn quality_settings(&mut self, ui: &mut egui::Ui) {

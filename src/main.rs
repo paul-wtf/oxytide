@@ -4,8 +4,8 @@
 mod animcover;
 mod app;
 mod audio;
-mod audiocache;
 mod cache;
+mod cleanup;
 mod card;
 mod config;
 mod cover3d;
@@ -81,6 +81,7 @@ fn main() -> eframe::Result<()> {
         if ipc::forward(link_arg.as_deref().unwrap_or("focus")) {
             return Ok(());
         }
+        cleanup::spawn();
         let handler = config::Settings::load().link_handler;
         std::thread::spawn(move || {
             desktop::set_link_handler(handler);

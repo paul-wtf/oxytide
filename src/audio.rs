@@ -65,15 +65,6 @@ pub enum AudioCmd {
     SetNormalize(bool),
     /// Fade out and pause at this moment (`None`: no sleep timer).
     SleepAt(Option<Instant>),
-    /// Like `Load` / `Preload`, but from the disk cache (no stream URL needed).
-    LoadCached {
-        track: Box<Track>,
-        play: bool,
-        start_at: f64,
-    },
-    PreloadCached {
-        track: Box<Track>,
-    },
     ClearPreload,
     /// Silence whatever plays right now (a skip is under way) without closing the device.
     Halt,
@@ -106,11 +97,6 @@ pub enum AudioEv {
         duration: f64,
     },
     Paused(bool),
-    /// A song that was meant to come from the cache is not (any more) there: look it up normally.
-    CacheMiss {
-        track_id: u64,
-        preload: bool,
-    },
     /// The next track could not be downloaded ahead of time.
     PreloadFailed { track_id: u64 },
     Ended,
@@ -195,8 +181,7 @@ struct Pending {
 
 /// Results of background work.
 enum Job {
-    /// `loudness`: found next to a cached song (a download already knows its own).
-    Downloaded { id: u64, result: Result<Vec<u8>, String>, loudness: Option<Loudness> },
+    Downloaded { id: u64, result: Result<Vec<u8>, String> },
     /// The track the user asked to play right now.
     Loaded {
         id: u64,
@@ -204,12 +189,9 @@ enum Job {
         track: Box<Track>,
         quality: String,
         play: bool,
-        from_cache: bool,
         start_at: f64,
         loudness: Option<Loudness>,
     },
-    /// A cached song could not be read.
-    Miss { id: u64, track_id: u64, preload: bool },
 }
 
 struct Engine {
@@ -368,73 +350,24 @@ impl Engine {
         self.loading = Some(id);
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
-            let result = fetch(&url, track.id, &quality, loudness).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Job::Loaded { id, result, track, quality, play, from_cache: false, start_at, loudness });
-        });
-    }
-
-    /// Start `track` from the disk cache.
-    fn load_cached(&mut self, track: Box<Track>, play: bool, start_at: f64) {
-        self.stop_all();
-        self.next = None;
-        let id = self.new_id();
-        self.loading = Some(id);
-        let tx = self.jobs_tx.clone();
-        std::thread::spawn(move || {
-            let cache = crate::audiocache::global();
-            let job = match cache.as_ref().and_then(|c| c.read(track.id)) {
-                Some((bytes, quality)) => {
-                    let loudness = cache.as_ref().and_then(|c| c.loudness(track.id));
-                    Job::Loaded { id, result: Ok(bytes), track, quality, play, from_cache: true, start_at, loudness }
-                }
-                None => Job::Miss { id, track_id: track.id, preload: false },
-            };
-            let _ = tx.send(job);
-        });
-    }
-
-    fn preload_cached(&mut self, track: Box<Track>) {
-        let id = self.new_id();
-        let quality = crate::audiocache::global().and_then(|c| c.find(track.id)).map(|(_, q)| q).unwrap_or_default();
-        self.next = Some(Pending { id, track: track.clone(), quality, bytes: None, loudness: None });
-        let tx = self.jobs_tx.clone();
-        std::thread::spawn(move || {
-            let cache = crate::audiocache::global();
-            let job = match cache.as_ref().and_then(|c| c.read(track.id)) {
-                Some((bytes, _)) => Job::Downloaded { id, result: Ok(bytes), loudness: cache.as_ref().and_then(|c| c.loudness(track.id)) },
-                None => Job::Miss { id, track_id: track.id, preload: true },
-            };
-            let _ = tx.send(job);
+            let result = download(&url).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Job::Loaded { id, result, track, quality, play, start_at, loudness });
         });
     }
 
     fn preload(&mut self, url: String, track: Box<Track>, quality: String, loudness: Option<Loudness>) {
         let id = self.new_id();
-        let track_id = track.id;
-        self.next = Some(Pending { id, track, quality: quality.clone(), bytes: None, loudness });
+        self.next = Some(Pending { id, track, quality, bytes: None, loudness });
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
-            let result = fetch(&url, track_id, &quality, loudness).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Job::Downloaded { id, result, loudness: None });
+            let result = download(&url).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Job::Downloaded { id, result });
         });
     }
 
     fn handle_job(&mut self, job: Job, ev: &Sender<AudioEv>) {
         match job {
-            Job::Miss { id, track_id, preload } => {
-                if preload {
-                    if self.next.as_ref().map(|n| n.id) == Some(id) {
-                        self.next = None;
-                    }
-                } else if self.loading == Some(id) {
-                    self.loading = None;
-                } else {
-                    return;
-                }
-                let _ = ev.send(AudioEv::CacheMiss { track_id, preload });
-            }
-            Job::Loaded { id, result, track, quality, play, from_cache, start_at, loudness } => {
-                let track_id = track.id;
+            Job::Loaded { id, result, track, quality, play, start_at, loudness } => {
                 if self.loading != Some(id) {
                     return;
                 }
@@ -464,21 +397,13 @@ impl Engine {
                         });
                         self.cur = Some(deck);
                     }
-                    Err(e) if from_cache => {
-                        // a damaged file in the cache: forget it and get the song again
-                        log::warn!("cached song unusable: {e:#}");
-                        if let Some(cache) = crate::audiocache::global() {
-                            cache.remove(track_id);
-                        }
-                        let _ = ev.send(AudioEv::CacheMiss { track_id, preload: false });
-                    }
                     Err(e) => {
                         log::warn!("playback failed: {e:#}");
                         let _ = ev.send(AudioEv::Error(format!("Playback failed: {e}")));
                     }
                 }
             }
-            Job::Downloaded { id, result, loudness } => {
+            Job::Downloaded { id, result } => {
                 if self.next.as_ref().map(|n| n.id) != Some(id) {
                     return;
                 }
@@ -486,9 +411,6 @@ impl Engine {
                     Ok(bytes) => {
                         if let Some(next) = &mut self.next {
                             next.bytes = Some(bytes);
-                            if loudness.is_some() {
-                                next.loudness = loudness;
-                            }
                         }
                     }
                     Err(e) => {
@@ -664,10 +586,6 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Sender<AudioEv>) {
             engine.normalize = on;
             engine.apply_volume();
         }
-        AudioCmd::LoadCached { track, play, start_at } => {
-            engine.cancel_sleep_fade();
-            engine.load_cached(track, play, start_at)
-        }
         AudioCmd::SleepAt(at) => {
             engine.sleep_at = at;
             if at.is_none() && engine.sleep_fade.is_some() {
@@ -678,7 +596,6 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Sender<AudioEv>) {
                 }
             }
         }
-        AudioCmd::PreloadCached { track } => engine.preload_cached(track),
         AudioCmd::ClearPreload => engine.next = None,
         AudioCmd::SetTransition(t) => {
             engine.transition = t;
@@ -850,21 +767,6 @@ fn open_device(name: &str) -> Result<MixerDeviceSink> {
         .context("starting output stream")
 }
 
-/// Download a song and keep a copy in the cache.
-fn fetch(url: &str, track_id: u64, quality: &str, loudness: Option<Loudness>) -> Result<Vec<u8>> {
-    let bytes = download(url)?;
-    if crate::audiocache::enabled() && track_id != 0 {
-        if let Some(cache) = crate::audiocache::global() {
-            cache.store(track_id, quality, &bytes);
-            if let Some(loudness) = loudness {
-                cache.store_loudness(track_id, loudness);
-            }
-            cache.prune_to_limit();
-        }
-    }
-    Ok(bytes)
-}
-
 fn download(url: &str) -> Result<Vec<u8>> {
     let client = reqwest::blocking::Client::builder()
         .user_agent("oxytide/0.1")
@@ -905,52 +807,5 @@ mod loudness_tests {
         let boost = Loudness { gain_db: 6.0, peak: 0.9 }.factor();
         assert!((boost - 1.0 / 0.9).abs() < 0.001, "{boost}");
         assert!(Loudness { gain_db: 40.0, peak: 0.01 }.factor() <= 4.0);
-    }
-}
-
-#[cfg(test)]
-mod cache_tests {
-    use super::*;
-    use std::io::{Read, Write};
-
-    /// A one-shot HTTP server that answers every request with `body`.
-    fn serve(body: Vec<u8>) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut stream = stream;
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body);
-            }
-        });
-        format!("http://{addr}/song.flac")
-    }
-
-    #[test]
-    fn a_downloaded_song_is_kept_and_found_again() {
-        let dir = std::env::temp_dir().join(format!("oxytide-fetch-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::env::set_var("XDG_CACHE_HOME", &dir);
-        // (the key of this installation is made next to the settings: keep the real ones out of it)
-        std::env::set_var("XDG_CONFIG_HOME", dir.join("config"));
-        crate::audiocache::configure(true, 1 << 30);
-        let url = serve(vec![7u8; 5000]);
-
-        let bytes = fetch(&url, 31337, "LOSSLESS", None).unwrap();
-        assert_eq!(bytes.len(), 5000);
-        let cache = crate::audiocache::global().unwrap();
-        let (cached, quality) = cache.read(31337).expect("kept");
-        assert_eq!((cached.len(), quality.as_str()), (5000, "LOSSLESS"));
-
-        // switched off: nothing is kept
-        crate::audiocache::configure(false, 1 << 30);
-        fetch(&url, 99, "LOSSLESS", None).unwrap();
-        assert!(!cache.has(99));
-        crate::audiocache::configure(true, 1 << 30);
-        cache.clear();
     }
 }

@@ -52,9 +52,9 @@ fn folder_size(path: &std::path::Path) -> u64 {
         .sum()
 }
 
-/// Everything the app keeps to start fast: songs, covers, the lists of the account.
+/// Everything the app keeps to start fast: covers and the lists of the account.
 pub fn total_size() -> u64 {
-    [crate::audiocache::dir(), crate::net::cache_dir(), dir()]
+    [crate::net::cache_dir(), dir()]
         .into_iter()
         .flatten()
         .map(|p| folder_size(&p))
@@ -63,9 +63,6 @@ pub fn total_size() -> u64 {
 
 /// Delete all of it. (Settings and the sign-in are not part of the cache.)
 pub fn clear_all() {
-    if let Some(songs) = crate::audiocache::global() {
-        songs.clear();
-    }
     for path in [crate::net::cache_dir(), dir()].into_iter().flatten() {
         let _ = std::fs::remove_dir_all(path);
     }
