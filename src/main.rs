@@ -37,8 +37,6 @@ mod tidal;
 mod transition;
 mod ui;
 mod update;
-#[cfg(target_os = "linux")]
-mod visualizer;
 
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,oxytide=info")).init();

@@ -78,8 +78,6 @@ pub struct System {
     now: Option<NowPlaying>,
     playback: Option<(bool, f64)>,
     playback_at: Instant,
-    #[cfg(target_os = "linux")]
-    visualizer: Option<crate::visualizer::Visualizer>,
 }
 
 impl System {
@@ -99,8 +97,6 @@ impl System {
             now: None,
             playback: None,
             playback_at: Instant::now(),
-            #[cfg(target_os = "linux")]
-            visualizer: None,
         }
     }
 
@@ -134,17 +130,6 @@ impl System {
         self.push_playback();
     }
 
-    /// Let Noctalia's audio visualizer hear the output Oxytide plays on.
-    #[cfg(target_os = "linux")]
-    pub fn set_visualizer(&mut self, on: bool) {
-        if !on {
-            self.visualizer = None;
-        } else if self.visualizer.is_none() {
-            let playing = self.playback.is_some_and(|(playing, _)| playing);
-            self.visualizer = crate::visualizer::Visualizer::start(playing);
-        }
-    }
-
     /// Is the song somewhere else than the desktop believes (a restart, a stall while loading)?
     pub fn drifted(&self, position: f64) -> bool {
         let Some((playing, sent)) = self.playback else { return false };
@@ -172,10 +157,6 @@ impl System {
 
     /// Playing/paused and the current position in seconds.
     pub fn set_playback(&mut self, playing: bool, position: f64) {
-        #[cfg(target_os = "linux")]
-        if let Some(visualizer) = &self.visualizer {
-            visualizer.set_playing(playing);
-        }
         self.playback = Some((playing, position));
         self.playback_at = Instant::now();
         self.push_playback();

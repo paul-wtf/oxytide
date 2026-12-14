@@ -29,8 +29,6 @@ pub struct Settings {
     pub discord_format: crate::presence::DiscordFormat,
     /// Media keys and the desktop's media controls (MPRIS / Windows SMTC).
     pub media_keys: bool,
-    /// Let the audio visualizer of the Noctalia shell hear the output Oxytide plays on (Linux).
-    pub noctalia_visualizer: bool,
     /// Tray icon.
     pub tray: bool,
     /// Handle `spotify:` and `tidal:` links (browsers offer to open them in oxytide).
@@ -142,7 +140,6 @@ impl Default for Settings {
             discord_when_paused: false,
             discord_format: Default::default(),
             media_keys: true,
-            noctalia_visualizer: true,
             tray: false,
             link_handler: true,
             theme_from_cover: true,
