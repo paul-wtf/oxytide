@@ -31,7 +31,6 @@ pub fn settings(mut cfg: Settings) -> Settings {
     cfg.auto_update = false;
     cfg.overlay = false;
     cfg.overlay_api = false;
-    cfg.overlay_recording = false;
     cfg.shuffle = false;
     cfg.volume = 0.8;
     // a gentle smile curve, so the equalizer has something to show
@@ -475,34 +474,5 @@ mod tests {
         assert_eq!(a.as_raw(), b.as_raw(), "same art at every size");
         let c = cover_art("https://resources.tidal.com/images/c0000002/x/320x320.jpg", 64);
         assert_ne!(a.as_raw(), c.as_raw());
-        if let Some(dir) = std::env::var_os("OXYTIDE_DEMO_DUMP") {
-            for n in 0..12u64 {
-                cover_art(&format!("https://resources.tidal.com/images/{}/320x320.jpg", cover_id('c', 9000 + n)), 200)
-                    .save(std::path::Path::new(&dir).join(format!("cover{n}.png")))
-                    .unwrap();
-            }
-        }
-    }
-
-    /// With `OXYTIDE_DEMO_DUMP=<dir>`: the overlay card for the demo's current song, as a PNG with transparency.
-    #[test]
-    fn dumps_the_overlay_card() {
-        let Some(dir) = std::env::var_os("OXYTIDE_DEMO_DUMP") else { return };
-        let tracks = tracks_for("demo-late-night");
-        let (now, next) = (&tracks[1], &tracks[2]);
-        let cover = cover_art(&now.cover_url(320).unwrap(), crate::card::COVER_PX);
-        let label = format!("{} — {}", next.title, next.artist_name());
-        let card = crate::card::render(&now.title, &now.artist_name(), Some(&label), Some(&cover), Some(0.42), 1.0);
-        // premultiplied → straight alpha for the PNG
-        let mut px = card.pixels.clone();
-        for p in px.chunks_mut(4) {
-            let alpha = p[3] as u32;
-            if alpha > 0 {
-                for c in &mut p[..3] {
-                    *c = ((*c as u32 * 255 / alpha).min(255)) as u8;
-                }
-            }
-        }
-        RgbaImage::from_raw(card.width, card.height, px).unwrap().save(std::path::Path::new(&dir).join("card.png")).unwrap();
     }
 }

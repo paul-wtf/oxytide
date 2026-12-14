@@ -6,7 +6,6 @@ mod app;
 mod audio;
 mod cache;
 mod cleanup;
-mod card;
 mod config;
 mod cover3d;
 #[cfg(debug_assertions)]

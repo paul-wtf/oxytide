@@ -1,9 +1,8 @@
 //! Optional "now playing" overlay for streaming and recording.
 //!
-//! A tiny HTTP server (localhost, or all interfaces if asked) with three independent parts:
+//! A tiny HTTP server (localhost, or all interfaces if asked) with two independent parts:
 //! - the overlay page (`/`): a transparent card for a browser source,
-//! - the API (`/api/now`, `/api/cover`): what plays now and next, as JSON,
-//! - the card as pixels (`/card.rgba`) for the recorder plugin.
+//! - the API (`/api/now`, `/api/cover`): what plays now and next, as JSON.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -41,14 +40,6 @@ impl Brief {
         })
     }
 
-    /// "Title — Artist"
-    fn label(&self) -> String {
-        if self.artist.is_empty() {
-            self.title.clone()
-        } else {
-            format!("{} — {}", self.title, self.artist)
-        }
-    }
 }
 
 /// What is playing now and what follows.
@@ -63,19 +54,17 @@ pub struct Song {
 pub struct Features {
     pub page: bool,
     pub api: bool,
-    pub card: bool,
 }
 
 impl Features {
     pub fn any(self) -> bool {
-        self.page || self.api || self.card
+        self.page || self.api
     }
 }
 
-/// A downloaded cover: the file as TIDAL sent it and a small decoded copy for the card.
+/// A downloaded cover: the file as TIDAL sent it.
 struct Cover {
     bytes: Vec<u8>,
-    image: image::RgbaImage,
 }
 
 #[derive(Default)]
@@ -229,7 +218,6 @@ fn handle(mut stream: TcpStream, shared: &Mutex<Shared>) -> std::io::Result<()> 
     let features = shared.lock().map(|s| s.features).unwrap_or_default();
     let allowed = match path {
         "/" | "/index.html" | "/overlay.json" => features.page,
-        "/card.rgba" => features.card,
         p if p.starts_with("/api/") => features.api,
         _ => true,
     };
@@ -252,20 +240,6 @@ fn handle(mut stream: TcpStream, shared: &Mutex<Shared>) -> std::io::Result<()> 
                 None => respond(&mut stream, "404 Not Found", "application/json", r#"{"error":"no cover"}"#),
             }
         }
-        "/card.rgba" => {
-            let scale = target
-                .split_once('?')
-                .and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("scale=")))
-                .and_then(|v| v.parse::<f32>().ok())
-                // NaN would slip through the clamp in `card::render`
-                .filter(|v| v.is_finite())
-                .unwrap_or(1.0)
-                .clamp(0.5, 3.0);
-            match card_bytes(shared, scale) {
-                Some((w, h, px)) => respond_bytes(&mut stream, "200 OK", "application/octet-stream", &format!("X-Width: {w}\r\nX-Height: {h}\r\n"), &px),
-                None => respond(&mut stream, "204 No Content", "text/plain", ""),
-            }
-        }
         _ => respond(&mut stream, "404 Not Found", "text/plain", "not found"),
     }
 }
@@ -280,23 +254,9 @@ fn fetch_cover(url: &str) -> Option<Cover> {
         .ok()?
         .bytes()
         .ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let image = image::imageops::resize(&img, crate::card::COVER_PX, crate::card::COVER_PX, image::imageops::FilterType::Triangle);
-    Some(Cover { bytes: bytes.to_vec(), image })
-}
-
-/// The card as raw pixels: the size in the headers, premultiplied RGBA in the body.
-fn card_bytes(shared: &Mutex<Shared>, scale: f32) -> Option<(u32, u32, Vec<u8>)> {
-    let s = shared.lock().ok()?;
-    if !s.features.card || !s.playing {
-        return None;
-    }
-    let song = s.song.as_ref()?;
-    let progress = (song.now.duration > 0.0).then(|| (position_now(&s) / song.now.duration) as f32);
-    let cover = s.cover.as_ref().and_then(|(_, c)| c.as_ref()).map(|c| &c.image);
-    let next = song.next.as_ref().map(Brief::label);
-    let card = crate::card::render(&song.now.title, &song.now.artist, next.as_deref(), cover, progress, scale);
-    Some((card.width, card.height, card.pixels))
+    // a picture, not an error page
+    image::guess_format(&bytes).ok()?;
+    Some(Cover { bytes: bytes.to_vec() })
 }
 
 /// Where the song is now: the last reported position plus the time since.
@@ -360,9 +320,9 @@ mod tests {
     }
 
     #[test]
-    fn serves_page_api_and_card_independently() {
+    fn serves_page_and_api_independently() {
         let mut o = Overlay::new();
-        o.set_features(Features { page: true, api: true, card: true });
+        o.set_features(Features { page: true, api: true });
         o.apply(true, 47231, false);
         assert!(o.running(), "{:?}", o.error);
         assert!(get(47231, "/").contains("<title>"));
@@ -372,18 +332,14 @@ mod tests {
         assert!(json.contains("\"title\":\"T\"") && json.contains("\"position\":12.0"), "{json}");
         assert!(json.contains("\"next\":{") && json.contains("\"title\":\"N\"") && json.contains("\"progress\":0.12"), "{json}");
         assert!(get(47231, "/api/cover").starts_with("HTTP/1.1 404"), "no cover without url");
-        assert!(get(47231, "/card.rgba").starts_with("HTTP/1.1 204"), "paused: no card");
-        o.set(Some(Song { now: brief(1, "T"), next: Some(brief(2, "N")) }), true, 12.0);
-        let card = get(47231, "/card.rgba");
-        assert!(card.contains("X-Width: 320") && card.contains("X-Height: 94"), "{}", &card[..card.len().min(80)]);
+        assert!(get(47231, "/card.rgba").starts_with("HTTP/1.1 404"), "the recorder card is gone");
         assert!(get(47231, "/nope").starts_with("HTTP/1.1 404"));
 
-        o.set_features(Features { page: false, api: true, card: false });
+        o.set_features(Features { page: false, api: true });
         assert!(get(47231, "/").contains("switched off"));
         assert!(get(47231, "/overlay.json").contains("switched off"));
-        assert!(get(47231, "/card.rgba").contains("switched off"));
         assert!(get(47231, "/api/now").contains("\"title\":\"T\""));
-        o.set_features(Features { page: true, api: false, card: false });
+        o.set_features(Features { page: true, api: false });
         assert!(get(47231, "/api/now").contains("switched off"));
         assert!(get(47231, "/overlay.json").contains("\"title\":\"T\""));
 
@@ -396,7 +352,7 @@ mod tests {
     #[ignore = "needs the network"]
     fn serves_the_cover() {
         let mut o = Overlay::new();
-        o.set_features(Features { page: false, api: true, card: false });
+        o.set_features(Features { page: false, api: true });
         o.apply(true, 47232, false);
         let mut b = brief(1, "T");
         b.cover = "https://resources.tidal.com/images/bdc3106f/c00d/4ff6/8df2/7139ec2ca491/320x320.jpg".into();
@@ -422,7 +378,7 @@ mod tests {
             return;
         }
         let mut o = Overlay::new();
-        o.set_features(Features { page: true, api: false, card: false });
+        o.set_features(Features { page: true, api: false });
         o.apply(true, 47233, false);
         assert!(TcpStream::connect((lan.as_str(), 47233)).is_err(), "closed to the network by default");
         o.apply(true, 47233, true);

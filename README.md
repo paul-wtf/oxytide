@@ -22,7 +22,6 @@ No Electron, no web view, just a small binary.</p>
   <a href="docs/screenshots/artist.jpg"><img src="docs/screenshots/artist.jpg" width="49%" alt="Artist page"></a>
   <a href="docs/screenshots/appearance.jpg"><img src="docs/screenshots/appearance.jpg" width="49%" alt="Appearance settings: the interface follows the cover"></a>
   <a href="docs/screenshots/equalizer.jpg"><img src="docs/screenshots/equalizer.jpg" width="49%" alt="Parametric equalizer"></a>
-  <a href="docs/screenshots/overlay.jpg"><img src="docs/screenshots/overlay.jpg" width="49%" alt="Now-playing overlay in a recording"></a>
 </p>
 
 <sub>Every artist, album, playlist and cover in these pictures is made up (the app's demo mode, available in debug builds with `OXYTIDE_DEMO=1`); no account or TIDAL content is shown.</sub>
@@ -47,7 +46,7 @@ No Electron, no web view, just a small binary.</p>
 - **Media keys and desktop media controls:** play/pause/next/previous/seek from your keyboard and from the media widgets of your desktop (MPRIS on Linux: KDE, GNOME, Noctalia, Waybar's `mpris` module, `playerctl`; System Media Transport Controls on Windows). Shows title, artist and cover.
 - **Tray icon:** StatusNotifierItem on Linux (KDE, Waybar, XFCE, … and GNOME with the AppIndicator extension), notification-area icon on Windows. Left click shows/hides the window, the menu has play/pause, next, previous and quit. Optionally keeps running in the tray when you close the window. Media keys and tray are configured in *Settings → System*.
 - **Updates:** checks GitHub for new releases (at startup and every few hours) and can download, verify (SHA-256) and install them itself, for the Linux binary, the AppImage and Windows; *Settings → System → Updates* has a switch for the check and for automatic installation.
-- **Now-playing overlay:** an optional local web page (cover, title, artist, progress, bottom left, transparent) for recordings and streams, served on `127.0.0.1` and used as a browser source; switch it on in *Settings → Overlay*. There is also a read-only JSON API on the same local server (`/api/now` with the current and next track, cover, progress; `/api/cover` for the picture), which you can switch on and off separately. On Linux, a built-in plugin for [GPU Screen Recorder](https://git.dec05eba.com/gpu-screen-recorder/about/) draws the same card (with the next track) into the bottom right of your recordings and replays, only while music plays; install it with one click in *Settings → Overlay* (source in `gsr-plugin/`).
+- **Now-playing overlay:** an optional local web page (cover, title, artist, progress, bottom left, transparent) for recordings and streams, served on `127.0.0.1` and used as a browser source; switch it on in *Settings → Overlay*. There is also a read-only JSON API on the same local server (`/api/now` with the current and next track, cover, progress; `/api/cover` for the picture), which you can switch on and off separately.
 - **Output device selection** (PipeWire/PulseAudio sinks on Linux, WASAPI devices on Windows).
 - **Single instance:** starting Oxytide again focuses the running window.
 - Keyboard shortcuts: `Space` play/pause, `Ctrl+→/←` next/previous, `→/←` seek ±10 s, `↑/↓` volume, `M` mute, `Ctrl+F` or `/` search.
@@ -105,8 +104,7 @@ On first start Oxytide shows a code and opens TIDAL's device-login page in your 
 | `src/presence.rs` | The status texts: templates, variables, release type |
 | `src/import.rs`, `src/link.rs` | Spotify import and Spotify/TIDAL link parsing |
 | `src/demo.rs` | Debug builds only: the made-up music behind the screenshots |
-| `gsr-plugin/` | C plugin for GPU Screen Recorder that draws the overlay card into recordings |
-| `src/overlay.rs`, `src/card.rs` | The optional now-playing overlay: a small localhost web server with a transparent page and a JSON endpoint |
+| `src/overlay.rs` | The optional now-playing overlay: a small localhost web server with a transparent page and a JSON endpoint |
 | `src/system.rs` | Media keys / MPRIS / Windows media controls and the tray icon |
 | `src/mpris.rs` | The MPRIS player interface (Linux) |
 | `src/ipc.rs`, `src/desktop.rs` | Single instance and Linux desktop integration |

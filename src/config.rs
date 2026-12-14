@@ -60,8 +60,6 @@ pub struct Settings {
     pub overlay_lan: bool,
     /// Serve the JSON API (`/api/now`, `/api/cover`).
     pub overlay_api: bool,
-    /// Offer the card to the GPU Screen Recorder plugin.
-    pub overlay_recording: bool,
     /// Look for a new version at startup (and every few hours).
     pub check_updates: bool,
     /// Download and install new versions without asking.
@@ -154,7 +152,6 @@ impl Default for Settings {
             overlay_port: 7788,
             overlay_lan: false,
             overlay_api: false,
-            overlay_recording: false,
             check_updates: true,
             auto_update: false,
             close_to_tray: false,
