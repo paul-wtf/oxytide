@@ -23,7 +23,6 @@ mod link;
 mod markdown;
 mod login;
 mod migrate;
-mod plugins;
 mod lyrics;
 mod model;
 mod nav;

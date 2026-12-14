@@ -130,6 +130,11 @@ pub fn parse(id: &str, text: &str) -> Result<CustomTheme, String> {
     })
 }
 
+/// A theme's id (its file name): small letters, digits, `-` and `_`, at most 40 characters.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 40 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
 /// All themes in a folder, and what is wrong with the ones that cannot be used.
 pub fn discover(dir: &Path) -> (Vec<CustomTheme>, Vec<(String, String)>) {
     let mut themes = Vec::new();
@@ -139,7 +144,7 @@ pub fn discover(dir: &Path) -> (Vec<CustomTheme>, Vec<(String, String)>) {
     files.sort();
     for path in files.into_iter().take(100) {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
-        let result = if !crate::plugins::manifest::valid_id(&stem) {
+        let result = if !valid_id(&stem) {
             Err("the file name may only have small letters, digits, - and _".to_string())
         } else {
             std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse(&stem, &t))
