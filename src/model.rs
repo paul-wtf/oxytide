@@ -77,13 +77,34 @@ impl Track {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "ArtistWire")]
 pub struct Artist {
     pub id: u64,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub picture: Option<String>,
+}
+
+/// An artist as TIDAL sends it. An artist without a photo of their own has `picture: null` in
+/// some answers (listening activity, the v2 pages) and the cover TIDAL shows for them in
+/// `selectedAlbumCoverFallback`; other answers put that cover in `picture` already.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtistWire {
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    picture: Option<String>,
+    #[serde(default)]
+    selected_album_cover_fallback: Option<String>,
+}
+
+impl From<ArtistWire> for Artist {
+    fn from(w: ArtistWire) -> Self {
+        Self { id: w.id, name: w.name, picture: w.picture.or(w.selected_album_cover_fallback) }
+    }
 }
 
 impl Artist {
@@ -407,6 +428,19 @@ impl Rewind {
 #[cfg(test)]
 mod rewind_tests {
     use super::*;
+
+    #[test]
+    fn an_artist_without_a_photo_gets_the_cover_tidal_shows_for_them() {
+        let own: Artist = serde_json::from_value(serde_json::json!({"id": 1, "name": "A", "picture": "p", "selectedAlbumCoverFallback": "c"})).unwrap();
+        assert_eq!(own.picture.as_deref(), Some("p"));
+        let none: Artist = serde_json::from_value(serde_json::json!({"id": 2, "name": "B", "picture": null, "selectedAlbumCoverFallback": "c"})).unwrap();
+        assert_eq!(none.picture.as_deref(), Some("c"));
+        let bare: Artist = serde_json::from_value(serde_json::json!({"id": 3})).unwrap();
+        assert!(bare.picture.is_none() && bare.name.is_empty());
+        // what is kept on disk reads back the same
+        let back: Artist = serde_json::from_str(&serde_json::to_string(&none).unwrap()).unwrap();
+        assert_eq!(back.picture.as_deref(), Some("c"));
+    }
 
     #[test]
     fn the_year_adds_up_its_months() {

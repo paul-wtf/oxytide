@@ -1399,6 +1399,8 @@ mod live_tests {
             let r = c.rewind(None).await.unwrap();
             println!("year {} of {:?}: {} months, {} streams, {} artists", r.year, r.years, r.months.len(), r.streams(), r.top_artists().len());
             println!("playlists {:?}", r.playlists.iter().map(|p| &p.title).collect::<Vec<_>>());
+            let without: Vec<_> = r.top_artists().into_iter().filter(|(a, _)| a.picture.is_none()).map(|(a, _)| a.name).collect();
+            println!("{} artists without a picture: {without:?}", without.len());
             assert!(!r.months.is_empty() && r.top_artists().iter().all(|(a, _)| a.id != 0 && !a.name.is_empty()));
         });
     }
