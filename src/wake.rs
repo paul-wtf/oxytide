@@ -24,16 +24,20 @@ pub fn quit_requested() -> bool {
     QUIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Something happened that can wait for the window's next frame (it draws on its own schedule):
+/// wake only the waiters.
+pub fn nudge() {
+    let mut count = COUNT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *count = count.wrapping_add(1);
+    CHANGED.notify_all();
+}
+
 /// The open window, which draws its next frame when woken.
 static WINDOW: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 
 /// Something happened: let every waiter look, and the window draw.
 pub fn wake() {
-    {
-        let mut count = COUNT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *count = count.wrapping_add(1);
-        CHANGED.notify_all();
-    }
+    nudge();
     let window = WINDOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if let Some(ctx) = window {
         ctx.request_repaint();

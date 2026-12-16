@@ -148,8 +148,14 @@ struct Events(Sender<AudioEv>);
 
 impl Events {
     fn send(&self, ev: AudioEv) {
+        // the position: the window shows it moving by itself and picks this up with its next frame
+        let quiet = matches!(ev, AudioEv::Progress { .. });
         let _ = self.0.send(ev);
-        crate::wake::wake();
+        if quiet {
+            crate::wake::nudge();
+        } else {
+            crate::wake::wake();
+        }
     }
 }
 
