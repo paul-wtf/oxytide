@@ -2428,7 +2428,7 @@ impl App {
                 .max_rect(center)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        // One capsule drawn by hand: egui's own frame is switched off, so the
+        // One field drawn by hand: egui's own frame is switched off, so the
         // field never shows a second outline when it gets focus.
         let search_id = egui::Id::new("search_field");
         let field = egui::Rect::from_center_size(rect.center(), egui::vec2(width, HEADER_HEIGHT));
@@ -2441,10 +2441,10 @@ impl App {
         } else {
             egui::Stroke::new(1.0_f32, ui::EDGE)
         };
-        let capsule = egui::CornerRadius::same((HEADER_HEIGHT / 2.0) as u8);
+        let round = ui::corners(HEADER_HEIGHT);
         let back = mid.interact(field, search_id.with("capsule"), egui::Sense::click());
-        mid.painter().rect_filled(field, capsule, if hovered || focused { CARD_HOVER } else { CARD });
-        mid.painter().rect_stroke(field, capsule, border, egui::StrokeKind::Inside);
+        mid.painter().rect_filled(field, round, if hovered || focused { CARD_HOVER } else { CARD });
+        mid.painter().rect_stroke(field, round, border, egui::StrokeKind::Inside);
 
         mid.painter().text(
             egui::pos2(field.left() + 20.0, field.center().y),
@@ -4674,7 +4674,7 @@ impl App {
                 let size = egui::vec2(galley.size().x + 44.0, 26.0);
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let p = ui.painter();
-                let round = egui::CornerRadius::same(13);
+                let round = ui::corners(size.y);
                 p.rect_filled(rect, round, ui::with_alpha(ui::panel_solid(), 220));
                 p.rect_stroke(rect, round, egui::Stroke::new(1.0_f32, ui::EDGE), egui::StrokeKind::Inside);
                 ui::paint_icon(p, egui::pos2(rect.left() + 17.0, rect.center().y), icons::WIFI_SLASH, 14.0, TEXT_DIM, egui::FontFamily::Proportional);
@@ -5152,7 +5152,7 @@ impl Measured {
 }
 
 const PLAYER_HEIGHT: f32 = 88.0;
-/// Height of the search capsule and the round header buttons.
+/// Height of the search field and the header buttons.
 const HEADER_HEIGHT: f32 = 44.0;
 /// Library width with covers only, and with names.
 const LIBRARY_COLLAPSED: f32 = 72.0;

@@ -833,6 +833,12 @@ pub fn play_button(ui: &mut Ui, playing: bool) -> Response {
 }
 
 /// A rounded text button with an optional leading icon.
+/// The corners of a button, field or chip `height` high: in the proportion of the home button's
+/// (14 on 44), so that they all have the same shape instead of some being capsules.
+pub fn corners(height: f32) -> CornerRadius {
+    CornerRadius::same((height * 14.0 / 44.0).round() as u8)
+}
+
 pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
     let width = ui
         .painter()
@@ -857,7 +863,7 @@ pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Res
         .painter()
         .layout_no_wrap(label.to_string(), FontId::proportional(14.0), ink);
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(18), fill);
+    p.rect_filled(rect, corners(rect.height()), fill);
     let mut x = rect.left() + 16.0;
     if !icon.is_empty() {
         let family = if primary { fill_family() } else { FontFamily::Proportional };
@@ -950,13 +956,14 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
         knob = with_alpha(knob, 140);
     }
     let p = ui.painter();
-    let radius = CornerRadius::same(12);
+    let radius = corners(rect.height());
     p.rect_filled(rect, radius, fill);
     if t < 0.99 {
         p.rect_stroke(rect, radius, Stroke::new(1.0_f32, with_alpha(EDGE, ((1.0 - t) * 255.0) as u8)), egui::StrokeKind::Inside);
     }
     let x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
-    p.circle_filled(egui::pos2(x, rect.center().y), 8.5, knob);
+    let knob_rect = Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(17.0, 17.0));
+    p.rect_filled(knob_rect, corners(knob_rect.height()), knob);
     resp
 }
 
@@ -968,7 +975,7 @@ pub fn glass_button(ui: &mut Ui, icon: &str, label: &str) -> Response {
     pointer_on_hover(&resp);
     let (fill, edge) = glass_colors(resp.hovered(), false);
     let p = ui.painter();
-    let radius = CornerRadius::same(13);
+    let radius = corners(rect.height());
     p.rect_filled(rect, radius, fill);
     p.rect_stroke(rect, radius, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
     let ink = lerp_color(TEXT, accent(), if resp.hovered() { 0.5 } else { 0.3 });
@@ -992,8 +999,8 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, 38.0), Sense::hover());
     let (fill, edge) = glass_colors(false, false);
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(13), fill);
-    p.rect_stroke(rect, CornerRadius::same(13), Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+    p.rect_filled(rect, corners(rect.height()), fill);
+    p.rect_stroke(rect, corners(rect.height()), Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
 
     // where each segment is, and the highlight gliding to the chosen one
     let mut x = rect.left() + 3.0;
@@ -1021,8 +1028,8 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
         _ => rect,
     };
     let p = ui.painter();
-    p.rect_filled(mark, CornerRadius::same(10), with_alpha(lerp_color(panel_solid(), accent(), 0.34), 255));
-    p.rect_stroke(mark, CornerRadius::same(10), Stroke::new(1.0_f32, with_alpha(accent(), 150)), egui::StrokeKind::Inside);
+    p.rect_filled(mark, corners(mark.height()), with_alpha(lerp_color(panel_solid(), accent(), 0.34), 255));
+    p.rect_stroke(mark, corners(mark.height()), Stroke::new(1.0_f32, with_alpha(accent(), 150)), egui::StrokeKind::Inside);
 
     let mut clicked = None;
     for (i, (slot, label)) in slots.iter().zip(labels).enumerate() {
@@ -1055,7 +1062,7 @@ pub fn pill(ui: &mut Ui, label: &str, active: bool, width: f32) -> Response {
         (CARD, TEXT_DIM)
     };
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(12), fill);
+    p.rect_filled(rect, corners(rect.height()), fill);
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -1110,7 +1117,7 @@ pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool, badge: Opt
             egui::pos2(rect.right() - size.x * 0.5 - 8.0, rect.center().y),
             size,
         );
-        p.rect_filled(r, CornerRadius::same(8), accent());
+        p.rect_filled(r, corners(r.height()), accent());
         p.galley(r.center() - galley.size() * 0.5, galley, BG);
     }
     resp

@@ -53,9 +53,10 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let p = ui.painter();
     if enabled {
         // a halo that grows when hovered
-        p.rect_filled(rect.expand(1.5 + 3.0 * hover), 25.0, with_alpha(accent(), (12.0 + 26.0 * hover) as u8));
+        let halo = rect.expand(1.5 + 3.0 * hover);
+        p.rect_filled(halo, ui::corners(halo.height()), with_alpha(accent(), (12.0 + 26.0 * hover) as u8));
     }
-    p.rect_filled(rect, 23.0, fill);
+    p.rect_filled(rect, ui::corners(rect.height()), fill);
     let dark = if ui::luminance(fill) > 0.5 { Color32::from_rgb(14, 15, 22) } else { Color32::WHITE };
     p.text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(16.0), dark);
     resp
@@ -68,8 +69,8 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(text_w + 34.0, 36.0), Sense::click());
     ui::pointer_on_hover(&resp);
     let (fill, edge) = ui::glass_colors(resp.hovered(), false);
-    ui.painter().rect_filled(rect, 18.0, fill);
-    ui.painter().rect_stroke(rect, 18.0, egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+    ui.painter().rect_filled(rect, ui::corners(rect.height()), fill);
+    ui.painter().rect_stroke(rect, ui::corners(rect.height()), egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, TEXT);
     resp
 }
