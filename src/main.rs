@@ -92,9 +92,7 @@ fn main() -> eframe::Result<()> {
     let command = std::env::args().skip(1).find_map(|a| ipc::command_of(&a));
     // screenshot runs (debug builds) stay out of a running instance's way
     let screenshot = cfg!(debug_assertions)
-        && (std::env::var_os("OXYTIDE_SHOT").is_some()
-           
-            || std::env::var_os("OXYTIDE_DEMO").is_some());
+        && (std::env::var_os("OXYTIDE_SHOT").is_some() || std::env::var_os("OXYTIDE_DEMO").is_some());
     #[cfg(windows)]
     if std::env::args().any(|a| a == "--uninstall") {
         desktop::windows::uninstall();

@@ -28,7 +28,9 @@ No Electron, no web view, just a small binary.</p>
 
 ## Features
 
-- **Streaming quality:** Oxytide requests the best quality TIDAL offers for every track (Hi-Res Lossless → Lossless FLAC → High AAC). Hi-Res streams use DASH, which the player cannot decode yet, so in practice you get lossless FLAC. On slow or metered connections, pick *High* (AAC 320 kbit/s) or *Data saver* (AAC 96 kbit/s) in *Settings → Playback*.
+- **Streaming quality:** Oxytide requests the best quality TIDAL offers for every track (Hi-Res Lossless up to 24-bit/192 kHz → Lossless FLAC → High AAC). Playback starts as soon as the first part has arrived, also for long Hi-Res tracks, and seeking fetches the part you jump to. On slow or metered connections, pick *High* (AAC 320 kbit/s) or *Data saver* (AAC 96 kbit/s) in *Settings → Playback*.
+- **Downloads and offline mode:** save tracks, albums and playlists for offline listening (menu → *Download*, or the button on an album or playlist page). They are stored encrypted for your account (in the quality you choose in *Settings → Playback → Downloads*, with a size limit and a minimum of free disk space), play without a connection, and are checked with TIDAL at least every 30 days. Without a connection Oxytide says so and plays what is downloaded; the library can be filtered to downloaded playlists.
+- **TIDAL Rewind:** your year in music, from TIDAL's *My Activity* (profile menu → *Rewind*, and a banner on the home page in December and January): your most played artists of the year and of each month, with their play counts. TIDAL only shares top artists and play counts, so there are no top songs, genres or minutes. Nothing is recorded by Oxytide itself.
 - **Volume normalization:** songs play at about the same loudness, using TIDAL's loudness data (ReplayGain), never pushed past their peak. On by default; switch it off in *Settings → Playback*.
 - **Search with link support:** search TIDAL for tracks, albums, artists and playlists, or paste a link instead. Spotify (tracks, albums, artists, playlists, `spotify:` URIs and `spotify.link` short links), YouTube / YouTube Music, TIDAL and [linkhop](https://github.com/paul-wtf/linkhop) links are converted and opened on TIDAL.
 - **Library:** your playlists, liked tracks, albums and artist pages (top tracks and releases).
@@ -44,11 +46,11 @@ No Electron, no web view, just a small binary.</p>
 - **Link handler:** `tidal:` and `spotify:` links (for example clicked in Discord) open in the app.
 - **Discord Rich Presence:** shows what you listen to (title and artist, and whether it is a single, `EP: name` or `Album: name`), with cover, the artist's picture, progress and a "Listen on TIDAL" button; optionally it stays while paused. All texts can be your own: fields in *Settings → Discord* take templates with variables such as `{title}`, `{artist}`, `{album}`, `{release}`, `{year}`, `{tracks}`, `{duration}` and `{quality}`, with a live preview. Updates are debounced, rate-limit friendly and survive Discord restarts.
 - **Media keys and desktop media controls:** play/pause/next/previous/seek from your keyboard and from the media widgets of your desktop (MPRIS on Linux: KDE, GNOME, Noctalia, Waybar's `mpris` module, `playerctl`; System Media Transport Controls on Windows). Shows title, artist and cover.
-- **Tray icon:** StatusNotifierItem on Linux (KDE, Waybar, XFCE, … and GNOME with the AppIndicator extension), notification-area icon on Windows. Left click shows/hides the window, the menu has play/pause, next, previous and quit. Optionally keeps running in the tray when you close the window. Media keys and tray are configured in *Settings → System*.
+- **Tray icon:** StatusNotifierItem on Linux (KDE, Waybar, XFCE, … and GNOME with the AppIndicator extension), and the classic X11 system tray where that is all there is (left click shows/hides, middle click plays/pauses); notification-area icon on Windows. Left click shows/hides the window, the menu has play/pause, next, previous and quit. Optionally keeps running in the tray when you close the window (closed, the window gives back its memory). Without any tray, Oxytide says once how to get the window back. Media keys and tray are configured in *Settings → System*.
 - **Updates:** checks GitHub for new releases (at startup and every few hours) and can download, verify (SHA-256) and install them itself, for the Linux binary, the AppImage and Windows; *Settings → System → Updates* has a switch for the check and for automatic installation.
-- **Now-playing overlay:** an optional local web page (cover, title, artist, progress, bottom left, transparent) for recordings and streams, served on `127.0.0.1` and used as a browser source; switch it on in *Settings → Overlay*. There is also a read-only JSON API on the same local server (`/api/now` with the current and next track, cover, progress; `/api/cover` for the picture), which you can switch on and off separately.
+- **Now-playing overlay:** an optional local web page (cover, title, artist, progress, bottom left, transparent) for recordings and streams, served on `127.0.0.1` and used as a browser source; switch it on in *Settings → Overlay*. There is also a read-only JSON API on the same local server (`/api/now` with the current and next track, cover, progress; `/api/cover` for the picture), which you can switch on and off separately. It answers only under an IP address or `localhost`, and other websites may only read it if you allow that (see [API.md](API.md#who-may-ask)).
 - **Output device selection** (PipeWire/PulseAudio sinks on Linux, WASAPI devices on Windows).
-- **Single instance:** starting Oxytide again focuses the running window.
+- **Single instance:** starting Oxytide again brings the running window to the front (on Wayland too). The launcher entry has *Play/Pause*, *Next*, *Previous*, *Show window* and *Quit* actions, also available as command-line flags (below).
 - Keyboard shortcuts: `Space` play/pause, `Ctrl+→/←` next/previous, `→/←` seek ±10 s, `↑/↓` volume, `M` mute, `Ctrl+F` or `/` search.
 
 ## Install
@@ -72,7 +74,21 @@ chmod +x oxytide-x86_64.AppImage
 
 ### Windows
 
-Download `oxytide-windows-x86_64.exe` from the [latest release](https://github.com/wildesPepega/oxytide/releases/latest) and run it. Signing in opens your default browser.
+Download `oxytide-windows-x86_64.exe` from the [latest release](https://github.com/wildesPepega/oxytide/releases/latest) and run it. Signing in opens your default browser. On its first start it copies itself to `%LOCALAPPDATA%\Programs\Oxytide` and runs from there, with a Start menu entry and an entry in *Installed apps* to remove it again; the downloaded file can then be deleted. To keep it where it is (a USB stick, say), put an empty `portable.txt` next to it or start it with `--no-install`.
+
+### Command line
+
+| | |
+| --- | --- |
+| `oxytide <link>` | Open a TIDAL, Spotify or YouTube link (in the running instance, if there is one) |
+| `oxytide --show` | Show the window of the running instance (or start) |
+| `oxytide --play-pause`, `--next`, `--previous` | Control the running instance (does nothing if none runs) |
+| `oxytide --quit` | End the running instance |
+| `oxytide --register` | Linux: add the application-menu entry and icon |
+| `oxytide --no-install` | Windows: run from where the file is |
+| `oxytide --uninstall` | Windows: remove the installed copy and its entries (settings and downloads stay) |
+
+`RUST_LOG` sets the log detail (default `warn,oxytide=info`). SIGTERM, SIGINT and SIGHUP end Oxytide like *Quit*.
 
 ### Build from source
 
@@ -96,8 +112,9 @@ On first start Oxytide shows a code and opens TIDAL's device-login page in your 
 | `src/app.rs` | The egui application: views, queue, settings, event handling |
 | `src/ui.rs` | Shared widgets and the theme |
 | `src/tidal.rs` | TIDAL API client: device login, token refresh, search, library, stream resolving |
-| `src/net.rs` | Background network thread that talks to the client |
-| `src/audio.rs` | Playback engine (rodio/cpal): decks, downloads, device selection |
+| `src/net.rs`, `src/http.rs`, `src/manifest.rs` | Background network thread; bounded HTTP helpers; stream manifests (files and DASH) |
+| `src/audio/` | Playback engine: `stream.rs` reads a stream while it downloads, `decode.rs` decodes (symphonia) and resamples, `output.rs` mixes the decks on the audio device (cpal), `mod.rs` drives them |
+| `src/download/` | Downloads and offline mode: encrypted files (`crypto.rs`), the store on disk (`store.rs`), the download manager (`mod.rs`) |
 | `src/transition.rs` | Gapless/crossfade planning and the fade source |
 | `src/eq.rs` | Equalizer and spectrum analysis |
 | `src/discord.rs` | Discord Rich Presence worker |
@@ -107,7 +124,9 @@ On first start Oxytide shows a code and opens TIDAL's device-login page in your 
 | `src/overlay.rs` | The optional now-playing overlay: a small localhost web server with a transparent page and a JSON endpoint |
 | `src/system.rs` | Media keys / MPRIS / Windows media controls and the tray icon |
 | `src/mpris.rs` | The MPRIS player interface (Linux) |
-| `src/ipc.rs`, `src/desktop.rs` | Single instance and Linux desktop integration |
+| `src/ipc.rs`, `src/desktop.rs`, `src/activation.rs` | Single instance (Unix socket, Windows named pipe), desktop entries and Windows install, Wayland window activation |
+| `src/xembed.rs` | The X11 system-tray icon, for panels without StatusNotifierItem |
+| `src/wake.rs`, `src/egl.rs`, `src/lru.rs` | Waking the core loop, the window's GPU context, size-bounded caches |
 | `src/config.rs`, `src/cache.rs`, `src/model.rs` | Settings, on-disk cache and data types |
 | `install.sh` | Linux installer used by the curl command |
 
@@ -119,7 +138,7 @@ Oxytide can be restyled with **themes** (a colour file, no code). See [API.md](A
 
 - **[SONE](https://github.com/lullabyX/sone) by lullabyX**: Oxytide builds on the work of this TIDAL desktop application. The TIDAL login flow (device authorization and the client configuration) and the way streams are resolved so that music playback works are taken from SONE. Thank you!
 - **[linkhop](https://github.com/paul-wtf/linkhop) by [paul-wtf](https://github.com/paul-wtf)**: the link conversion service Oxytide uses to open and share links across TIDAL, Spotify and YouTube. Thank you!
-- [egui / eframe](https://github.com/emilk/egui), [rodio](https://github.com/RustAudio/rodio), [cpal](https://github.com/RustAudio/cpal), [discord-rich-presence](https://crates.io/crates/discord-rich-presence), [souvlaki](https://github.com/Sinono3/souvlaki), [ksni](https://github.com/iovxw/ksni), [tray-icon](https://github.com/tauri-apps/tray-icon), [Phosphor icons](https://phosphoricons.com/) and [reqwest](https://github.com/seanmonstar/reqwest), and [OpenH264](https://github.com/cisco/openh264) (via the [openh264](https://crates.io/crates/openh264) crate, built from source) with the [mp4](https://crates.io/crates/mp4) crate for the animated covers. H.264 can be subject to patent licensing in some countries; if that matters to you, switch off *Animated covers* and build without them.
+- [egui / eframe](https://github.com/emilk/egui), [symphonia](https://github.com/pdeljanov/Symphonia), [rubato](https://github.com/HEnquist/rubato), [rtrb](https://github.com/mgeier/rtrb), [cpal](https://github.com/RustAudio/cpal), [RustCrypto](https://github.com/RustCrypto) (XChaCha20-Poly1305, HKDF), [x11rb](https://github.com/psychon/x11rb), [wayland-rs](https://github.com/Smithay/wayland-rs), [discord-rich-presence](https://crates.io/crates/discord-rich-presence), [souvlaki](https://github.com/Sinono3/souvlaki), [ksni](https://github.com/iovxw/ksni), [tray-icon](https://github.com/tauri-apps/tray-icon), [Phosphor icons](https://phosphoricons.com/) and [reqwest](https://github.com/seanmonstar/reqwest), and [OpenH264](https://github.com/cisco/openh264) (via the [openh264](https://crates.io/crates/openh264) crate, built from source) with the [mp4](https://crates.io/crates/mp4) crate for the animated covers. H.264 can be subject to patent licensing in some countries; if that matters to you, switch off *Animated covers* and build without them.
 - **[Radiant Lyrics](https://radiant-lyrics.org) by [meowarex](https://github.com/meowarex/TidaLuna-Plugins)**: the *Wave* cover transition (a glowing wave with ripples sweeping across the cover) is a port of its cover swap shader, which in turn is based on the DJ cover transitions by [visiuun](https://github.com/visiuun/tidaluna-plugins). Based on [Radiant Lyrics](https://radiant-lyrics.org) by meowarex. Thank you!
 - The TIDAL name and logo belong to TIDAL.
 
