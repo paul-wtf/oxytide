@@ -323,6 +323,11 @@ async fn worker(
         // the sign-in), so starting a song never waits for a slow artist page or an import.
         // Edits stay in this loop, one after the other, in the order they were made.
         let cmd = match cmd {
+            // covers: from disk at once, downloads a few at a time; never behind other commands
+            Cmd::Image(url) => {
+                tokio::spawn(fetch_image(client.http(), url, ev.clone(), images.clone()));
+                continue;
+            }
             Cmd::ResolveTrack { .. }
             | Cmd::ResolveDownload { .. }
             | Cmd::LoadRewind { .. }
@@ -334,6 +339,8 @@ async fn worker(
             | Cmd::ArtistPicture { .. }
             | Cmd::OpenLink { .. }
             | Cmd::Prepare { .. }
+            | Cmd::LoadHome
+            | Cmd::LoadFavorites
             | Cmd::Search(_) => {
                 let (client, ev, reads, prepared) = (client.clone(), ev.clone(), reads.clone(), prepared.clone());
                 tokio::spawn(async move {
@@ -363,6 +370,9 @@ async fn worker(
             | Cmd::ArtistPicture { .. }
             | Cmd::OpenLink { .. }
             | Cmd::Prepare { .. }
+            | Cmd::LoadHome
+            | Cmd::LoadFavorites
+            | Cmd::Image(_)
             // answered on their own task above
             | Cmd::Search(_) => {}
             Cmd::SetLiked { track_id, liked } => {
@@ -420,16 +430,6 @@ async fn worker(
                 let result = client.create_playlist(&title).await.map(|_| ());
                 finish_playlist_edit(&mut client, &ev, result, "Playlist created").await;
             }
-            Cmd::LoadHome => load_home(&mut client, &ev).await,
-            Cmd::LoadFavorites => match client.user_id {
-                Some(id) => match client.favorite_tracks(id).await {
-                    Ok(tracks) => {
-                        send_tracks(&ev, "liked".to_string(), tracks);
-                    }
-                    Err(e) => send_error(&ev, &e),
-                },
-                None => send_error(&ev, &anyhow::anyhow!("not signed in")),
-            },
             Cmd::ImportSpotify { id, job } => {
                 import_job = job;
                 let fetched = crate::import::fetch_embed(&client.http(), "playlist", &id).await;
@@ -499,13 +499,7 @@ async fn worker(
                     });
                 });
             }
-            Cmd::Image(url) => {
-                let (http, ev, images) = (client.http(), ev.clone(), images.clone());
-                tokio::spawn(async move {
-                    let Ok(_turn) = images.acquire_owned().await else { return };
-                    fetch_image(http, url, ev).await;
-                });
-            }
+
         }
     }
 }
@@ -547,6 +541,16 @@ impl Prepared {
 async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: &Prepared) {
     match cmd {
         Cmd::OpenLink { link, show } => open_link(&mut client, &ev, link, show).await,
+        Cmd::LoadHome => load_home(&mut client, &ev).await,
+        Cmd::LoadFavorites => match client.user_id {
+            Some(id) => match client.favorite_tracks(id).await {
+                Ok(tracks) => {
+                    send_tracks(&ev, "liked".to_string(), tracks);
+                }
+                Err(e) => send_error(&ev, &e),
+            },
+            None => send_error(&ev, &anyhow::anyhow!("not signed in")),
+        },
         Cmd::Prepare { track_id } => {
             let info = match prepared.get(track_id) {
                 Some(info) => info,
@@ -974,29 +978,28 @@ async fn login(client: &mut TidalClient, ev: &Sender<Ev>) {
     }
 }
 
+/// The session (which sets the account and country of the client) in order with the other
+/// commands; the profile, the playlists and the home page then load on their own task, so the
+/// commands behind this one do not wait for them.
 async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>) {
     match client.session_info().await {
         Ok((user_id, country_code)) => {
             // The session call may have refreshed the token; persist the result.
             let _ = ev.send(Ev::Tokens(client.current_tokens()));
-            let (user_name, picture) = client
-                .user_profile(user_id)
-                .await
-                .unwrap_or_default();
-            let _ = ev.send(Ev::LoggedIn {
-                user_id,
-                user_name,
-                picture,
-                country_code,
-            });
-            match client.user_playlists(user_id).await {
-                Ok(playlists) => {
-                    crate::cache::write("playlists", &playlists);
-                    let _ = ev.send(Ev::Playlists(playlists));
+            let (mut client, ev) = (client.clone(), ev.clone());
+            tokio::spawn(async move {
+                let (user_name, picture) = client.user_profile(user_id).await.unwrap_or_default();
+                let _ = ev.send(Ev::LoggedIn { user_id, user_name, picture, country_code });
+                let mut home_client = client.clone();
+                let (playlists, ()) = tokio::join!(client.user_playlists(user_id), load_home(&mut home_client, &ev));
+                match playlists {
+                    Ok(playlists) => {
+                        crate::cache::write("playlists", &playlists);
+                        let _ = ev.send(Ev::Playlists(playlists));
+                    }
+                    Err(e) => send_error(&ev, &e),
                 }
-                Err(e) => send_error(ev, &e),
-            }
-            load_home(client, ev).await;
+            });
         }
         Err(e) => send_error(ev, &e),
     }
@@ -1071,10 +1074,19 @@ pub fn cache_dir() -> Option<std::path::PathBuf> {
     dirs::cache_dir().map(|d| d.join("oxytide").join("covers"))
 }
 
+/// The part of a picture's address that names the picture: mix covers come with a `token` that
+/// changes from one answer to the next, while the picture stays the same.
+pub fn picture_key(url: &str) -> &str {
+    match url.split_once('?') {
+        Some((base, query)) if query.split('&').all(|p| p.starts_with("token=")) => base,
+        _ => url,
+    }
+}
+
 /// Stable file name for a URL (FNV-1a, hex).
 fn cache_file(url: &str) -> Option<std::path::PathBuf> {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in url.bytes() {
+    for byte in picture_key(url).bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -1091,7 +1103,9 @@ pub fn prune_cover_cache() {
 /// Covers written since the cache was last pruned.
 static COVERS_WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-async fn fetch_image(http: reqwest::Client, url: String, ev: Sender<Ev>) {
+/// A cover from the disk cache, or else downloaded (only downloads wait for one of the few
+/// download turns: covers on disk never queue behind slow ones).
+async fn fetch_image(http: reqwest::Client, url: String, ev: Sender<Ev>, turns: Arc<Semaphore>) {
     let path = cache_file(&url);
 
     // 1) disk cache
@@ -1099,6 +1113,7 @@ async fn fetch_image(http: reqwest::Client, url: String, ev: Sender<Ev>) {
         let read = path.clone();
         if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || crate::fsx::read_limited(&read, MAX_IMAGE_BYTES)).await {
             if decode_and_send(&url, bytes, &ev).await {
+                log::trace!("cover from disk");
                 return;
             }
             let _ = tokio::fs::remove_file(path).await;
@@ -1106,6 +1121,7 @@ async fn fetch_image(http: reqwest::Client, url: String, ev: Sender<Ev>) {
     }
 
     // 2) network, then store
+    let Ok(_turn) = turns.acquire_owned().await else { return };
     let bytes = match http.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => match crate::http::body(resp, crate::http::MAX_IMAGE).await {
             Ok(b) => b,
@@ -1114,6 +1130,7 @@ async fn fetch_image(http: reqwest::Client, url: String, ev: Sender<Ev>) {
         _ => return,
     };
     if decode_and_send(&url, bytes.clone(), &ev).await {
+        log::trace!("cover downloaded");
         if let Some(path) = path {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = crate::fsx::write_cache(&path, &bytes);
@@ -1160,4 +1177,20 @@ fn send_error(ev: &Sender<Ev>, error: &anyhow::Error) {
         return;
     }
     let _ = ev.send(Ev::Error(crate::http::redact(&error.to_string())));
+}
+
+
+#[cfg(test)]
+mod picture_tests {
+    use super::picture_key;
+
+    #[test]
+    fn a_changing_token_keeps_the_same_cache_file() {
+        let a = "https://images.tidal.com/0/EIAFGIAF/CAEQCCID?token=db03d6ce";
+        let b = "https://images.tidal.com/0/EIAFGIAF/CAEQCCID?token=68a07058";
+        assert_eq!(picture_key(a), picture_key(b));
+        assert_eq!(picture_key("https://resources.tidal.com/images/a/b/320x320.jpg"), "https://resources.tidal.com/images/a/b/320x320.jpg");
+        // other queries may name another picture: kept
+        assert_ne!(picture_key("https://x.example/p?size=1"), picture_key("https://x.example/p?size=2"));
+    }
 }

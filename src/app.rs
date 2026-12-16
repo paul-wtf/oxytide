@@ -579,7 +579,7 @@ impl App {
             eq_preset: None,
             eq_selected: 0,
             eq_new_name: String::new(),
-            textures: Lru::new(TEXTURE_BYTES),
+            textures: Textures::new(TEXTURE_BYTES),
             requested: HashSet::new(),
             palettes: Lru::new(METADATA_ENTRIES),
             blur_tex: Lru::new(BACKDROPS),
@@ -659,9 +659,9 @@ impl App {
             app.finished = true;
         }
         if logged_in {
+            // (the home page comes with the user)
             app.net.send(Cmd::LoadUser);
             app.net.send(Cmd::LoadFavorites);
-            app.net.send(Cmd::LoadHome);
         }
         if let Some(text) = start_link {
             app.open_external(&text);
@@ -815,7 +815,7 @@ impl App {
                     self.make_wallpaper(&url, &rgba, width, height);
                     let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
                     let texture = ctx.load_texture(&url, image, egui::TextureOptions::LINEAR);
-                    self.insert_texture(url, texture);
+                    self.insert_texture(&url, texture);
                 }
                 Ev::Artist(page) => {
                     let id = page.artist.id;
@@ -1988,12 +1988,13 @@ impl App {
             if let Some(bytes) = crate::net::cached_cover(url) {
                 if let Some(rgba) = crate::net::decode_cover(&bytes) {
                     self.sync_budget -= 1;
+                    log::trace!("cover decoded in the frame");
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     let pixels = rgba.as_raw();
                     self.make_wallpaper(url, pixels, size[0], size[1]);
                     let image = egui::ColorImage::from_rgba_unmultiplied(size, pixels);
                     let texture = ctx.load_texture(url, image, egui::TextureOptions::LINEAR);
-                    self.insert_texture(url.to_string(), texture);
+                    self.insert_texture(url, texture);
                     self.requested.insert(url.to_string());
                     ctx.request_repaint();
                     return;
@@ -2001,15 +2002,17 @@ impl App {
             }
         }
         if self.requested.insert(url.to_string()) {
+            log::trace!("cover asked of the network worker");
             self.net.send(Cmd::Image(url.to_string()));
         }
     }
 
     /// Keep a cover texture; covers that had to make room can be asked for again.
-    fn insert_texture(&mut self, url: String, texture: TextureHandle) {
+    fn insert_texture(&mut self, url: &str, texture: TextureHandle) {
         let [w, h] = texture.size();
         for dropped in self.textures.insert(url, texture, w * h * 4) {
-            self.requested.remove(&dropped);
+            // `requested` holds whole addresses: forget every one of that picture
+            self.requested.retain(|u| crate::net::picture_key(u) != dropped);
         }
     }
 
@@ -3593,7 +3596,7 @@ impl App {
                         "https://local-cover.invalid/{uuid}/{}",
                         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
                     );
-                    self.insert_texture(key.clone(), tex);
+                    self.insert_texture(&key, tex);
                     for pl in &mut self.playlists {
                         if pl.uuid == uuid {
                             pl.square_image = Some(key.clone());
@@ -5891,7 +5894,36 @@ const METADATA_ENTRIES: usize = 2048;
 /// Artist pages kept for going back.
 const ARTIST_PAGES: usize = 32;
 
-type Textures = crate::lru::Lru<String, TextureHandle>;
+/// The cover textures, by picture: a mix cover whose address only got a new token is the same
+/// texture (see `net::picture_key`).
+struct Textures(crate::lru::Lru<String, TextureHandle>);
+
+impl Textures {
+    fn new(budget: usize) -> Self {
+        Self(crate::lru::Lru::new(budget))
+    }
+
+    fn get(&self, url: &str) -> Option<&TextureHandle> {
+        self.0.get(crate::net::picture_key(url))
+    }
+
+    fn contains_key(&self, url: &str) -> bool {
+        self.0.contains_key(crate::net::picture_key(url))
+    }
+
+    /// Keep a texture; returns the (keys of the) ones that had to make room.
+    fn insert(&mut self, url: &str, texture: TextureHandle, cost: usize) -> Vec<String> {
+        self.0.insert(crate::net::picture_key(url).to_string(), texture, cost)
+    }
+
+    fn next_frame(&mut self) {
+        self.0.next_frame();
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
 
 /// The shortest time between two frames on Wayland.
 const FRAME_GAP: Duration = Duration::from_micros(6_900);
