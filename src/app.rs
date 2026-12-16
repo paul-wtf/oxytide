@@ -7370,7 +7370,9 @@ mod debug_shot {
                     self.track_changed = Instant::now();
                 }
             }
-            if crate::demo::enabled() && self.playing {
+            // without a real stream nothing feeds the meters: the demo moves them itself
+            let fake_meters = crate::demo::enabled() && self.playing && std::env::var_os("OXYTIDE_DEMO_STREAM").is_none();
+            if fake_meters {
                 // moving bars on the "playing" indicators
                 let t = started.elapsed().as_secs_f32();
                 for (i, bar) in self.viz.iter_mut().enumerate() {
@@ -7379,7 +7381,10 @@ mod debug_shot {
                 }
             }
             let Some(path) = path else {
-                ctx.request_repaint_after(Duration::from_millis(100));
+                // no picture to take: frames only while the demo sets up or moves the meters
+                if fake_meters || !self.shot.prepared {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
                 return;
             };
             let wait = std::env::var("OXYTIDE_SHOT_WAIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(6);
