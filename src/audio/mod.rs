@@ -113,6 +113,9 @@ pub enum AudioEv {
         playing: bool,
         /// Where in the song it began (0 unless a song is picked up again).
         start: f64,
+        /// The stream's sample rate and channels.
+        rate: u32,
+        channels: u16,
     },
     Progress {
         position: f64,
@@ -435,6 +438,8 @@ impl Engine {
                 fade,
                 playing,
                 start: if auto { 0.0 } else { ready.start },
+                rate: ready.rate,
+                channels: ready.channels,
             });
         }
 

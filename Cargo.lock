@@ -2926,6 +2926,7 @@ dependencies = [
  "libloading",
  "log",
  "md5",
+ "miniz_oxide 0.8.9",
  "mp4",
  "openh264",
  "pulldown-cmark",

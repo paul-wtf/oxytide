@@ -59,6 +59,8 @@ pub struct Settings {
     /// Scrobbling to `ListenBrainz`: the account name and its user token (a secret; empty: off).
     pub listenbrainz_user: String,
     pub listenbrainz_token: String,
+    /// The Winamp look.
+    pub winamp: WinampSettings,
     /// How the next cover takes over in the full-screen player.
     pub cover_effect: crate::cover3d::CoverEffect,
     /// Serve the now-playing overlay page on localhost, and the port for it.
@@ -112,6 +114,42 @@ pub struct Settings {
     pub last_source: Option<String>,
     /// Which search hint the last start showed (the next start shows another one).
     pub last_search_hint: usize,
+}
+
+/// The Winamp look: whether it is on and how it is set up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WinampSettings {
+    pub enabled: bool,
+    /// The skin's file name in the skins folder; empty: Oxytide's own.
+    pub skin: String,
+    pub double: bool,
+    pub equalizer: bool,
+    pub playlist: bool,
+    /// The main window rolled up to its title bar.
+    pub shade: bool,
+    /// The clock counts down.
+    pub remaining: bool,
+    /// Above other windows (Winamp's A); not every desktop allows it.
+    pub on_top: bool,
+    pub vis: VisMode,
+    /// Left/right balance, -1 … 1 (only while the Winamp look is on).
+    pub balance: f32,
+}
+
+impl Default for WinampSettings {
+    fn default() -> Self {
+        Self { enabled: false, skin: String::new(), double: false, equalizer: true, playlist: true, shade: false, remaining: false, on_top: false, vis: VisMode::Spectrum, balance: 0.0 }
+    }
+}
+
+/// What the little display of the Winamp look shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VisMode {
+    #[default]
+    Spectrum,
+    Oscilloscope,
+    Off,
 }
 
 /// The best stream quality to ask TIDAL for.
@@ -177,6 +215,7 @@ impl Default for Settings {
             lastfm_session: String::new(),
             listenbrainz_user: String::new(),
             listenbrainz_token: String::new(),
+            winamp: WinampSettings::default(),
             cover_effect: crate::cover3d::CoverEffect::default(),
             overlay: false,
             overlay_port: 7788,

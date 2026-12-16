@@ -4,6 +4,7 @@ mod eq_view;
 mod settings_kit;
 mod settings_view;
 mod themes_ui;
+mod winamp_view;
 
 use std::collections::HashSet;
 
@@ -222,6 +223,14 @@ pub struct App {
     /// Which text field of the Discord settings was used last (a clicked variable goes there).
     discord_focus: usize,
     scrobbler: crate::scrobble::Scrobbler,
+    /// The playing stream's sample rate and channels.
+    now_format: (u32, u16),
+    /// The Winamp look, while it is shown.
+    winamp: Option<Box<winamp_view::WinampView>>,
+    /// A skin file picked in the file dialog.
+    winamp_pick: Option<std::sync::mpsc::Receiver<std::path::PathBuf>>,
+    /// Leaving the Winamp look: the window size to go back to, while it is asked for.
+    winamp_unsize: Option<(egui::Vec2, Option<winamp_view::SizeAsked>)>,
     /// How long the current song has really played (for scrobbling).
     listen: crate::scrobble::Listen,
     /// Linking Last.fm: the page where the listener allows it, while Oxytide waits.
@@ -480,6 +489,10 @@ impl App {
             discord_quality: String::new(),
             discord_focus: 1,
             scrobbler,
+            now_format: (0, 2),
+            winamp: None,
+            winamp_pick: None,
+            winamp_unsize: None,
             listen: crate::scrobble::Listen::default(),
             lastfm_page: None,
             listenbrainz_input: String::new(),
@@ -968,6 +981,8 @@ impl App {
                     fade,
                     playing: engine_playing,
                     start,
+                    rate,
+                    channels,
                 } => {
                     // a start the user has already skipped past is stale
                     if auto && self.loading.is_some() || !auto && self.loading != Some(track.id) {
@@ -1000,6 +1015,7 @@ impl App {
                     self.position = 0.0;
                     self.position_at = Instant::now();
                     self.now_quality = quality;
+                    self.now_format = (rate, channels);
                     // what the engine really does, not what was meant when the load was sent: a
                     // click on play/pause in between must not leave the button the wrong way round
                     self.playing = engine_playing;
@@ -2297,6 +2313,8 @@ impl App {
         }
         crate::wake::set_window(None);
         self.egui_ctx = None;
+        // its textures belong to this window; it comes back with the next one
+        self.winamp = None;
         self.textures.clear();
         self.blur_tex.clear();
         self.requested.clear();
@@ -2637,6 +2655,7 @@ impl App {
         let (name, country) = (user.name.clone(), user.country.clone());
         let mut open_settings = false;
         let mut open_rewind = false;
+        let mut open_winamp = false;
         let mut logout = false;
         let area = egui::Area::new(egui::Id::new("profile_menu"))
             .order(egui::Order::Foreground)
@@ -2675,6 +2694,9 @@ impl App {
                         if menu_item(ui, icons::GEAR, "Settings").clicked() {
                             open_settings = true;
                         }
+                        if menu_item(ui, icons::LIGHTNING, "Winamp look").clicked() {
+                            open_winamp = true;
+                        }
                         if menu_item(ui, icons::SIGN_OUT, "Sign out").clicked() {
                             logout = true;
                         }
@@ -2691,6 +2713,9 @@ impl App {
             self.audio.send(AudioCmd::ListDevices);
             self.settings_open = true;
             self.profile_menu_open = false;
+        } else if open_winamp {
+            self.profile_menu_open = false;
+            self.enter_winamp(ctx);
         } else if open_rewind {
             self.profile_menu_open = false;
             self.open_rewind(None);
@@ -4939,6 +4964,20 @@ impl eframe::App for App {
         }
         self.shortcuts(ctx);
 
+        // the Winamp look replaces everything below while it is on
+        if self.user.is_some() && self.cfg.winamp.enabled && self.winamp.is_none() {
+            self.enter_winamp(ctx);
+        }
+        if self.winamp.is_some() {
+            if self.user.is_some() {
+                self.winamp_frame(ctx);
+                return;
+            }
+            // signed out: the sign-in needs Oxytide's look; it comes back after signing in
+            self.leave_winamp(ctx, true);
+        }
+        self.restore_size(ctx);
+
         // wallpaper: blurred cover + the palette of the current song
         let cover_url = self.current.as_ref().and_then(|t| t.cover_url(COVER_NOW));
         let mut palette = cover_url.as_ref().and_then(|u| self.palettes.get(u)).copied();
@@ -6566,6 +6605,33 @@ mod debug_shot {
                 // `OXYTIDE_SHOT_SCALE=1.25`: the interface size
                 if let Some(scale) = std::env::var("OXYTIDE_SHOT_SCALE").ok().and_then(|v| v.parse().ok()) {
                     ctx.set_zoom_factor(scale);
+                }
+                // `OXYTIDE_SHOT_WINAMP=builtin|<skin.wsz>`, `OXYTIDE_SHOT_WINAMP_OPTS=double,shade,noeq,nopl,scope,remaining,menu`
+                if let Ok(skin) = std::env::var("OXYTIDE_SHOT_WINAMP") {
+                    if skin != "builtin" {
+                        match crate::winamp::install(std::path::Path::new(&skin)) {
+                            Ok(name) => self.cfg.winamp.skin = name,
+                            Err(e) => log::warn!("shot skin: {e:#}"),
+                        }
+                    }
+                    let opts = std::env::var("OXYTIDE_SHOT_WINAMP_OPTS").unwrap_or_default();
+                    let w = &mut self.cfg.winamp;
+                    w.double = opts.contains("double");
+                    w.shade = opts.contains("shade");
+                    w.equalizer = !opts.contains("noeq");
+                    w.playlist = !opts.contains("nopl");
+                    w.remaining = opts.contains("remaining");
+                    if opts.contains("scope") {
+                        w.vis = crate::config::VisMode::Oscilloscope;
+                    }
+                    self.cfg.eq.apply_gains(&[5.0, 4.0, 2.0, 0.0, -2.0, -1.0, 1.0, 3.0, 4.5, 5.0]);
+                    self.cfg.eq.enabled = true;
+                    self.enter_winamp(ctx);
+                    if opts.contains("menu") {
+                        if let Some(view) = self.winamp.as_mut() {
+                            view.show_options(egui::pos2(12.0, 10.0));
+                        }
+                    }
                 }
                 if let Some(q) = self.shot.search.clone() {
                     self.search_query = q;

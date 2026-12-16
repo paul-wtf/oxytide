@@ -398,6 +398,16 @@ impl App {
             }
         });
 
+        section(ui, "Winamp", |ui| {
+            let switch = row(ui, "Winamp look", "Main window, equalizer and playlist as in Winamp 2, with classic skins (.wsz). Right-click it for its menu; Eject or \u{201c}Oxytide view\u{201d} comes back here.", |ui| {
+                action_button(ui, icons::LIGHTNING, "Switch", true)
+            });
+            if switch.clicked() {
+                let ctx = ui.ctx().clone();
+                self.enter_winamp(&ctx);
+            }
+        });
+
         section(ui, "Colours", |ui| {
             let mut v = self.cfg.theme_from_cover;
             if switch_row(ui, &mut v, "Match the interface to the cover",

@@ -63,6 +63,7 @@ mod transition;
 mod ui;
 mod update;
 mod wake;
+mod winamp;
 #[cfg(target_os = "linux")]
 mod xembed;
 

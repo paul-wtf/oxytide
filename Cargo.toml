@@ -26,7 +26,7 @@ eframe = { version = "0.31", default-features = false, features = [
 ] }
 egui = "0.31"
 egui-phosphor = { version = "0.9", features = ["regular", "bold", "fill"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
 
 cpal = "0.17"
 
@@ -41,6 +41,7 @@ toml = "1.2.2"
 symphonia = { version = "0.5", default-features = false, features = ["flac", "isomp4", "aac", "pcm", "wav"] }
 rtrb = "0.4.1"
 rubato = "5.1.1"
+miniz_oxide = "0.8"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 hkdf = "0.13"
 getrandom = "0.4"

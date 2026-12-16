@@ -87,6 +87,9 @@ pub struct Ready {
     pub duration: f64,
     /// Where in the track the first frame of the ring is.
     pub start: f64,
+    /// The stream's own sample rate and channels.
+    pub rate: u32,
+    pub channels: u16,
 }
 
 /// Shared between a deck's decoder thread and the engine.
@@ -284,7 +287,8 @@ impl Job {
             }
         }
         log::debug!("decoder ready after {:?} (at {start:.2} s)", began.elapsed());
-        let _ = status.ready.set(Ready { duration, start: start.max(0.0) });
+        let channels = params.channels.map_or(2, |c| u16::try_from(c.count()).unwrap_or(2));
+        let _ = status.ready.set(Ready { duration, start: start.max(0.0), rate, channels });
         crate::wake::wake();
 
         let mut out = Output::new(rate, self.out_rate)?;

@@ -27,6 +27,10 @@ pub const MIN_Q: f32 = 0.2;
 pub const MAX_Q: f32 = 10.0;
 /// Number of log-spaced analyser bins between 20 Hz and 20 kHz.
 pub const SPEC_BINS: usize = 120;
+/// Points of the waveform the analyser keeps (an oscilloscope of Winamp's width).
+pub const WAVE_POINTS: usize = 76;
+/// Samples the waveform spans (about 13 ms at 44.1 kHz).
+const WAVE_SPAN: usize = 576;
 
 /// Centre frequencies of the default ISO-style octave layout.
 pub const DEFAULT_FREQS: [f32; NUM_BANDS] = [
@@ -480,6 +484,9 @@ pub struct EqShared {
     peak: AtomicU32,
     reduction: AtomicU32,
     spectrum: Mutex<[f32; SPEC_BINS]>,
+    wave: Mutex<[f32; WAVE_POINTS]>,
+    /// Left/right balance, -1 (left only) … 1 (right only), as f32 bits.
+    balance: AtomicU32,
 }
 
 impl EqShared {
@@ -494,6 +501,8 @@ impl EqShared {
             peak: AtomicU32::new(0),
             reduction: AtomicU32::new(0),
             spectrum: Mutex::new([-100.0; SPEC_BINS]),
+            wave: Mutex::new([0.0; WAVE_POINTS]),
+            balance: AtomicU32::new(0.0_f32.to_bits()),
         })
     }
 
@@ -539,6 +548,17 @@ impl EqShared {
     /// Spectrum in dBFS per log-spaced bin (about -100 … 0).
     pub fn spectrum(&self) -> [f32; SPEC_BINS] {
         self.spectrum.lock().map_or([-100.0; SPEC_BINS], |s| *s)
+    }
+
+    /// The latest few milliseconds of the output, -1 … 1.
+    pub fn wave(&self) -> [f32; WAVE_POINTS] {
+        self.wave.lock().map_or([0.0; WAVE_POINTS], |w| *w)
+    }
+
+    /// Left/right balance: -1 only left, 0 both, 1 only right.
+    pub fn set_balance(&self, balance: f32) {
+        let balance = if balance.is_finite() { balance.clamp(-1.0, 1.0) } else { 0.0 };
+        self.balance.store(balance.to_bits(), Ordering::Relaxed);
     }
 
     pub fn clear_meters(&self) {
@@ -620,6 +640,12 @@ impl Analyzer {
         }
         if let Ok(mut out) = shared.spectrum.try_lock() {
             *out = self.smooth;
+        }
+        if let Ok(mut wave) = shared.wave.try_lock() {
+            let start = self.pos + FFT_SIZE - WAVE_SPAN;
+            for (j, point) in wave.iter_mut().enumerate() {
+                *point = self.ring[(start + j * WAVE_SPAN / WAVE_POINTS) % FFT_SIZE];
+            }
         }
     }
 }
@@ -745,6 +771,8 @@ pub struct EqChain {
     meter_peak: f32,
     meter_hold: f32,
     meter_count: u32,
+    /// Gains of the left and right channel (the balance).
+    sides: [f32; 2],
 }
 
 impl EqChain {
@@ -767,6 +795,7 @@ impl EqChain {
             meter_peak: 0.0,
             meter_hold: 0.0,
             meter_count: 0,
+            sides: [1.0; 2],
         }
     }
 
@@ -793,6 +822,8 @@ impl EqChain {
     pub fn process(&mut self, frame: &mut [f32; 2]) {
         if self.check == 0 {
             self.refresh();
+            let balance = f32::from_bits(self.shared.balance.load(Ordering::Relaxed));
+            self.sides = [(1.0 - balance).min(1.0), (1.0 + balance).min(1.0)];
         }
         self.check = (self.check + 1) & 0xff;
 
@@ -813,6 +844,8 @@ impl EqChain {
             *sample = x as f32;
         }
 
+        frame[0] *= self.sides[0];
+        frame[1] *= self.sides[1];
         // the limiter delays the frame by a couple of milliseconds
         self.limiter.process(frame, self.limiter_active);
 
