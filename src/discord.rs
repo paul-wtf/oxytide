@@ -255,9 +255,9 @@ impl Worker {
         }
         // don't flood Discord when the user skips through tracks
         if let Some(shown) = &self.shown {
-            let since = shown.at.elapsed();
-            if since < MIN_UPDATE_GAP {
-                self.due = Some(Instant::now() + MIN_UPDATE_GAP.checked_sub(since).unwrap());
+            let left = MIN_UPDATE_GAP.saturating_sub(shown.at.elapsed());
+            if !left.is_zero() {
+                self.due = Some(Instant::now() + left);
                 return;
             }
         }

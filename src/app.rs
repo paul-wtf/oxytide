@@ -3014,8 +3014,9 @@ impl App {
     fn auto_search(&mut self, ctx: &egui::Context) {
         let Some(at) = self.search_pending else { return };
         let wait = Duration::from_millis(350);
-        if at.elapsed() < wait {
-            ctx.request_repaint_after(wait.checked_sub(at.elapsed()).unwrap());
+        let left = wait.saturating_sub(at.elapsed());
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
             return;
         }
         self.search_pending = None;
