@@ -2,7 +2,7 @@
 //! nodes, the editor of the chosen band, and faders with preamp and an output meter.
 
 use eframe::egui::{
-    self, ecolor::Hsva, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Mesh, Rect,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Mesh, Rect,
     Response, RichText, Sense, Shape, Stroke, Ui,
 };
 
@@ -11,7 +11,7 @@ use crate::eq::{
     MIN_FREQ, MIN_Q, NUM_BANDS, SPEC_BINS,
 };
 use crate::ui::{
-    pill, pointer_on_hover, with_alpha, accent, plot_background, BG, CARD_HOVER, DANGER, LINE, OK, TEXT,
+    from_hsl, pill, pointer_on_hover, to_hsl, with_alpha, accent, plot_background, BG, CARD_HOVER, DANGER, LINE, OK, TEXT,
     TEXT_DIM, WARN,
 };
 
@@ -23,14 +23,12 @@ const CURVE_POINTS: usize = 260;
 const GRAPH_HEIGHT: f32 = 270.0;
 const FADER_HEIGHT: f32 = 160.0;
 
-/// The colour of a band: a rainbow with the default look, otherwise a spread of hues around the
-/// cover's accent so the bands stay apart but belong to the theme.
+/// The colour of a band: the accent (which follows the cover, like the rest of the app), its hue
+/// turned a little from band to band so that neighbours stay apart.
 fn band_color(index: usize) -> Color32 {
     let at = index as f32 / (NUM_BANDS - 1).max(1) as f32;
-    match crate::ui::accent_hue() {
-        Some(hue) => Hsva::new((hue + (at - 0.5) * 0.5).rem_euclid(1.0), 0.55, 1.0, 1.0).into(),
-        None => Hsva::new(index as f32 / NUM_BANDS as f32 * 0.8 + 0.02, 0.55, 1.0, 1.0).into(),
-    }
+    let (hue, sat, light) = to_hsl(accent());
+    from_hsl(hue + (at - 0.5) * 0.16, sat.clamp(0.45, 0.85), light.clamp(0.6, 0.76))
 }
 
 fn freq_label(freq: f32) -> String {

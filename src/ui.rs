@@ -104,12 +104,6 @@ pub fn accent_dim() -> Color32 {
     glass(70, a.r(), a.g(), a.b())
 }
 
-/// The accent's hue (0‥1) when the theme follows a cover, `None` with the default look.
-pub fn accent_hue() -> Option<f32> {
-    let a = accent();
-    (a != DEFAULT_ACCENT).then(|| to_hsl(a).0)
-}
-
 /// The dark field behind plots and meters: the glass, a little darker.
 pub fn plot_background() -> Color32 {
     lerp_color(BG, panel_solid(), 0.5)
@@ -1011,10 +1005,21 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
             r
         })
         .collect();
-    let target = slots.get(selected).copied().unwrap_or(rect);
-    let glide_x = ui.ctx().animate_value_with_time(id.with("x"), target.left(), 0.18);
-    let glide_w = ui.ctx().animate_value_with_time(id.with("w"), target.width(), 0.18);
-    let mark = Rect::from_min_size(egui::pos2(glide_x, target.top()), egui::vec2(glide_w, target.height()));
+    // what glides is the place in the row, not a position on the screen: the highlight is put
+    // where the segments are now, so it moves along with a window that changes size at once
+    // instead of catching up with it (or starting from where it was last time)
+    let last = slots.len().saturating_sub(1);
+    let at = ui.ctx().animate_value_with_time(id.with("at"), selected.min(last) as f32, 0.18);
+    let mark = match (slots.get(at.floor() as usize), slots.get(at.ceil() as usize)) {
+        (Some(a), Some(b)) => {
+            let f = at - at.floor();
+            Rect::from_min_max(
+                egui::pos2(egui::lerp(a.left()..=b.left(), f), a.top()),
+                egui::pos2(egui::lerp(a.right()..=b.right(), f), a.bottom()),
+            )
+        }
+        _ => rect,
+    };
     let p = ui.painter();
     p.rect_filled(mark, CornerRadius::same(10), with_alpha(lerp_color(panel_solid(), accent(), 0.34), 255));
     p.rect_stroke(mark, CornerRadius::same(10), Stroke::new(1.0_f32, with_alpha(accent(), 150)), egui::StrokeKind::Inside);

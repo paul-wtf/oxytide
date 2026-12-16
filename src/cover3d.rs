@@ -647,6 +647,9 @@ vec3 wv_fringe(sampler2D s, vec2 uv, vec2 off) {
 vec3 wave(vec2 uv, float t) {
     // nearly linear, so the wave does not crawl at the end and is gone exactly when the transition is
     float mixv = mix(t, ease(t), 0.08);
+    // how much wave there is: it rises at the start and dies away by the end, so that the first
+    // frame is the old cover and the last one the new cover, with nothing cut off in between
+    float life = smoothstep(0.0, 0.08, t) * (1.0 - smoothstep(0.72, 1.0, t));
     float clock = u_time;
     float jitter = u_origin.x * 37.0 + u_origin.y * 91.0;
     // the colour of the new cover, punched up
@@ -660,24 +663,24 @@ vec3 wave(vec2 uv, float t) {
     float radial = length(fromMid);
     float pulseAge = (t - 0.5) * 3.0;
     float pulse = pulseAge >= 0.0 ? exp(-pulseAge * 1.5) : 0.0;
-    float swell = pulseAge > 0.0 ? exp(-abs(radial - pulseAge * 0.62) * 13.0) * pulse : 0.0;
+    float swell = pulseAge > 0.0 ? exp(-abs(radial - pulseAge * 0.62) * 13.0) * pulse * life : 0.0;
     vec2 bentUv = 0.5 + fromMid + normalize(fromMid + 1e-5) * swell * 0.04;
     vec2 aberr = fromMid * (0.05 * swell);
-    float busy = step(0.002, mixv) * step(mixv, 0.998);
 
     float w = uv.x * 0.74 + uv.y * 0.26 + sin(uv.y * 7.0 + clock * 1.7) * 0.045
         + (wv_octaves(uv * 3.0 + jitter + vec2(0.0, clock * 0.08)) - 0.47) * 0.16;
-    // the wave's middle travels from just before the first corner (w about 0) to just past the
-    // last one (w about 1.13, plus the glow's reach) so that it leaves exactly when the transition ends
-    float gap = w - mix(-0.28, 1.34, mixv);
+    // the wave's middle travels from just before the first corner (w about 0) to past the last
+    // one (w about 1.13): its bright line leaves the cover at about three quarters of the time,
+    // and the glow behind it fades out (see `life`) while the rest of the way is covered
+    float gap = w - mix(-0.28, 1.62, mixv);
     float side = smoothstep(-0.01, 0.01, gap);
-    float bulge = exp(-abs(gap) * 9.0) * busy;
-    float wiggle = sin(gap * 70.0 - clock * 5.0) * exp(-abs(gap) * 7.0) * busy;
+    float bulge = exp(-abs(gap) * 9.0) * life;
+    float wiggle = sin(gap * 70.0 - clock * 5.0) * exp(-abs(gap) * 7.0) * life;
     vec2 shove = vec2(0.74, 0.26) * (bulge * 0.07 + wiggle * 0.018);
     vec3 shade = mix(wv_fringe(u_to, bentUv - shove, aberr + vec2(0.01 * bulge, 0.0)),
                      wv_fringe(u_from, bentUv + shove, aberr + vec2(0.02 * bulge, 0.0)), side);
     shade *= 1.0 + wiggle * 0.18;
-    float shine = (exp(-abs(gap) * 45.0) * 1.4 + exp(-abs(gap) * 8.0) * 0.25) * busy;
+    float shine = (exp(-abs(gap) * 45.0) * 1.4 + exp(-abs(gap) * 8.0) * 0.25) * life;
     vec3 hueLight = mix(hue, vec3(1.0), 0.55);
     float headroom = 1.0 - 0.65 * dot(shade, vec3(0.3, 0.6, 0.1));
     shade += shine * 0.3 * hueLight * headroom;
