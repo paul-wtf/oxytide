@@ -2715,7 +2715,7 @@ impl App {
                         if menu_item(ui, icons::GEAR, "Settings").clicked() {
                             open_settings = true;
                         }
-                        if menu_item(ui, icons::LIGHTNING, "Winamp look").clicked() {
+                        if menu_item(ui, icons::LIGHTNING, "WinAMP look").clicked() {
                             open_winamp = true;
                         }
                         if menu_item(ui, icons::SIGN_OUT, "Sign out").clicked() {
