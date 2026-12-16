@@ -95,6 +95,7 @@ pub enum AudioCmd {
     Stop,
     Seek(f64),
     SetVolume(f32),
+    ListDevices,
     SetDevice(String),
 }
 
@@ -121,6 +122,7 @@ pub enum AudioEv {
     /// The next track could not be prepared.
     PreloadFailed { track_id: u64 },
     Ended,
+    OutputFailed,
     Error(String),
 }
 
@@ -361,10 +363,9 @@ impl Engine {
     /// Called every few milliseconds: decoder news, the mixer's events, transitions, progress.
     fn tick(&mut self, ev: &Events) {
         if self.output.as_ref().is_some_and(|o| o.broken.load(Ordering::Relaxed)) {
-            log::warn!("the audio device went away");
+            log::warn!("audio output stopped responding");
             self.release_output();
-            ev.send(AudioEv::Error("The audio device went away".into()));
-            ev.send(AudioEv::Ended);
+            ev.send(AudioEv::OutputFailed);
             return;
         }
         let mut events = Vec::new();
@@ -467,7 +468,6 @@ impl Engine {
 
 fn audio_thread(rx: &Receiver<AudioCmd>, ev: &Events, volume: f32, device: String, eq: Arc<EqShared>, transition: Transition, normalize: bool) {
     let mut engine = Engine::new(volume, device, eq, transition, normalize);
-    ev.send(AudioEv::Devices(list_devices()));
     loop {
         // tick often while something plays, so transitions and progress are on time
         let wait = if engine.active() { 25 } else { 250 };
@@ -524,6 +524,7 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
                 out.volume.store(v.to_bits(), Ordering::Relaxed);
             }
         }
+        AudioCmd::ListDevices => ev.send(AudioEv::Devices(list_devices())),
         AudioCmd::SetDevice(name) => {
             engine.device_name = name;
             engine.release_output();
@@ -598,7 +599,7 @@ const CPAL_PREFIX: &str = "cpal:";
 
 /// Output devices with their real names. On PipeWire/PulseAudio systems these are
 /// the sinks ("`GoXLRMini` Music", …); otherwise the raw cpal devices are listed.
-pub fn list_devices() -> Vec<OutputDevice> {
+fn list_devices() -> Vec<OutputDevice> {
     let sinks = list_sinks();
     if !sinks.is_empty() {
         return sinks;
@@ -675,4 +676,15 @@ mod loudness_tests {
         assert!((boost - 1.0 / 0.9).abs() < 0.001, "{boost}");
         assert!(Loudness { gain_db: 40.0, peak: 0.01 }.factor() <= 4.0);
     }
+}
+
+#[test]
+fn startup_leaves_audio_devices_alone() {
+    let (tx, rx) = mpsc::channel();
+    let (events, received) = mpsc::channel();
+    // An immediate shutdown runs startup synchronously without a timer or a sound server.
+    drop(tx);
+    let transition = Transition { mode: transition::TransitionMode::Off, seconds: 0.0 };
+    audio_thread(&rx, &Events(events), 1.0, String::new(), EqShared::new(crate::eq::EqSettings::default()), transition, false);
+    assert!(received.try_iter().next().is_none());
 }

@@ -928,17 +928,18 @@ impl App {
     fn handle_audio_events(&mut self) {
         while let Some(ev) = self.audio.try_recv() {
             match ev {
-                AudioEv::Devices(devices) => {
-                    if self.devices.is_empty()
-                        && !self.cfg.output_device.is_empty()
-                        && !devices.iter().any(|d| d.id == self.cfg.output_device)
-                    {
-                        // The stored device is gone; fall back to default.
-                        self.cfg.output_device.clear();
-                        self.audio.send(AudioCmd::SetDevice(String::new()));
-                        self.dirty = true;
-                    }
-                    self.devices = devices;
+                // A temporarily missing sink must not stop playback or erase the saved choice.
+                AudioEv::Devices(devices) => self.devices = devices,
+                AudioEv::OutputFailed => {
+                    // A broken output affects the entire queue. Retry this song on Play.
+                    self.remember_position();
+                    self.resume = self.current.as_ref().map(|t| (t.id, self.position));
+                    self.loading = None;
+                    self.preload = None;
+                    self.finished = true;
+                    self.playing = false;
+                    self.discord.send(DiscordCmd::SetPlaying { playing: false, position: self.position });
+                    self.toast("Audio output stopped. Check the output device and press Play to retry.".into());
                 }
                 AudioEv::Started {
                     track,
@@ -2603,6 +2604,8 @@ impl App {
                 })
         });
         if open_settings {
+            // Leave the sound server alone at startup and pick up newly connected devices.
+            self.audio.send(AudioCmd::ListDevices);
             self.settings_open = true;
             self.profile_menu_open = false;
         } else if open_rewind {

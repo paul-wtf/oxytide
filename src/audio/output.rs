@@ -274,14 +274,31 @@ pub struct Output {
     pub volume: Arc<AtomicU32>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only moving streams between sinks closes it"))]
     pub gate: Arc<AtomicBool>,
-    /// The stream broke (device gone): open it again.
+    /// The device disappeared or its callback stopped making progress.
     pub broken: Arc<AtomicBool>,
 }
 
 impl Output {
     pub fn open(device: &cpal::Device, volume: f32, eq: &Arc<EqShared>) -> Result<Self> {
         let supported = device.default_output_config().context("asking the device for its format")?;
-        let config: cpal::StreamConfig = supported.config();
+        let config = supported.config();
+        // CPAL's ALSA backend doubles the period for its buffer. The default 512-frame
+        // period can leave no headroom at a PipeWire quantum of 1024, stalling playback.
+        #[cfg(target_os = "linux")]
+        if let cpal::SupportedBufferSize::Range { min, max } = *supported.buffer_size() {
+            const PERIOD: u32 = 2048;
+            if (min..=max).contains(&PERIOD) {
+                let buffered = cpal::StreamConfig { buffer_size: cpal::BufferSize::Fixed(PERIOD), ..config };
+                match Self::open_stream(device, &buffered, supported.sample_format(), volume, eq) {
+                    Ok(out) => return Ok(out),
+                    Err(e) => log::warn!("could not open buffered audio output, trying device defaults: {e:#}"),
+                }
+            }
+        }
+        Self::open_stream(device, &config, supported.sample_format(), volume, eq)
+    }
+
+    fn open_stream(device: &cpal::Device, config: &cpal::StreamConfig, format: cpal::SampleFormat, volume: f32, eq: &Arc<EqShared>) -> Result<Self> {
         let rate = config.sample_rate;
         let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(64);
         let (ev_tx, ev_rx) = rtrb::RingBuffer::new(64);
@@ -304,14 +321,15 @@ impl Output {
             taken: 0,
         };
         let channels = usize::from(config.channels).max(1);
-        let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => build::<f32>(device, &config, channels, mixer, broken.clone()),
-            cpal::SampleFormat::I16 => build::<i16>(device, &config, channels, mixer, broken.clone()),
-            cpal::SampleFormat::I32 => build::<i32>(device, &config, channels, mixer, broken.clone()),
-            cpal::SampleFormat::U16 => build::<u16>(device, &config, channels, mixer, broken.clone()),
+        let stream = match format {
+            cpal::SampleFormat::F32 => build::<f32>(device, config, channels, mixer, broken.clone()),
+            cpal::SampleFormat::I16 => build::<i16>(device, config, channels, mixer, broken.clone()),
+            cpal::SampleFormat::I32 => build::<i32>(device, config, channels, mixer, broken.clone()),
+            cpal::SampleFormat::U16 => build::<u16>(device, config, channels, mixer, broken.clone()),
             other => return Err(anyhow!("the device wants samples as {other}, which is not supported")),
         }?;
         stream.play().context("starting the output stream")?;
+        log::info!("audio output opened: {config:?}, {format}");
         Ok(Self { _stream: stream, rate, cmds: cmd_tx, events: ev_rx, volume, gate, broken })
     }
 
@@ -327,10 +345,16 @@ fn build<T>(device: &cpal::Device, config: &cpal::StreamConfig, channels: usize,
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
+    // ALSA can keep reporting POLLERR without calling the mixer again. Limit logging
+    // and let the engine drop that stream instead of spinning indefinitely.
+    const MAX_CONSECUTIVE_ERRORS: u32 = 8;
+    let errors = Arc::new(AtomicU32::new(0));
+    let reset = errors.clone();
     device
         .build_output_stream(
             config,
             move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+                reset.store(0, Ordering::Relaxed);
                 mixer.commands();
                 for frame in out.chunks_exact_mut(channels) {
                     let [l, r] = mixer.frame();
@@ -347,8 +371,14 @@ where
                 mixer.publish();
             },
             move |e| {
-                log::warn!("audio output error: {e}");
-                if matches!(e, cpal::StreamError::DeviceNotAvailable) {
+                if broken.load(Ordering::Relaxed) {
+                    return;
+                }
+                let previous = errors.fetch_add(1, Ordering::Relaxed);
+                if previous == 0 {
+                    log::warn!("audio output error: {e}");
+                }
+                if previous + 1 >= MAX_CONSECUTIVE_ERRORS || matches!(e, cpal::StreamError::DeviceNotAvailable | cpal::StreamError::StreamInvalidated) {
                     broken.store(true, Ordering::Relaxed);
                     crate::wake::wake();
                 }
@@ -371,4 +401,22 @@ pub fn device(name: &str) -> Result<cpal::Device> {
         None => None,
     };
     found.or_else(|| host.default_output_device()).ok_or_else(|| anyhow!("no output device found"))
+}
+
+/// Run against a virtual output with a 1024-frame `PipeWire` quantum and a second stream.
+/// A stalled ALSA callback used to consume only the initial buffer and then report POLLERR.
+#[test]
+#[ignore = "requires a running audio server"]
+fn output_keeps_consuming_frames() {
+    let mut output = Output::open(&device("").unwrap(), 1.0, &EqShared::new(crate::eq::EqSettings::default())).unwrap();
+    let rate = output.rate;
+    let (mut tx, rx) = rtrb::RingBuffer::new(rate as usize * 8);
+    while tx.push(0.0).is_ok() {}
+    let played = Arc::new(AtomicU64::new(0));
+    output.send(MixCmd::Start(Slot::new(1, rx, played.clone(), Arc::default(), 1.0)));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let before = played.load(Ordering::Relaxed);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let frames = played.load(Ordering::Relaxed) - before;
+    assert!(frames.abs_diff(u64::from(rate) * 2) < u64::from(rate) / 5, "{frames} frames in two seconds at {rate} Hz");
 }
