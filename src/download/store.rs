@@ -211,7 +211,7 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     let mut free = 0u64;
     // SAFETY: `wide` is a NUL-terminated path and `free` a valid place for the answer; the other
     // outputs are optional and left out.
-    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &raw mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
     (ok != 0).then_some(free)
 }
 

@@ -45,6 +45,9 @@ pub enum Block {
 }
 
 /// Turn Markdown into blocks.
+/// A table row: its cells, each a run of inline text.
+type Row = Vec<Vec<Inline>>;
+
 pub fn parse(markdown: &str) -> Vec<Block> {
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut blocks: Vec<Vec<Block>> = vec![Vec::new()];
@@ -58,11 +61,12 @@ pub fn parse(markdown: &str) -> Vec<Block> {
     let mut lists: Vec<(Option<u64>, Vec<Item>)> = Vec::new();
     let mut tasks: Vec<Option<bool>> = Vec::new();
     // tables
-    let mut table: Option<(Vec<Vec<Inline>>, Vec<Vec<Vec<Inline>>>)> = None;
+    let mut table: Option<(Row, Vec<Row>)> = None;
     let mut row: Vec<Vec<Inline>> = Vec::new();
     let mut in_head = false;
 
     // text that stands loose (inside a tight list item) becomes a paragraph before the next block
+    #[allow(clippy::items_after_statements, reason = "a helper of this parser only, next to the state it works on")]
     fn flush(inline: &mut Vec<Inline>, blocks: &mut [Vec<Block>]) {
         if !inline.is_empty() {
             if let Some(top) = blocks.last_mut() {
@@ -74,7 +78,6 @@ pub fn parse(markdown: &str) -> Vec<Block> {
     for event in Parser::new_ext(markdown, options) {
         match event {
             Event::Start(tag) => match tag {
-                Tag::Paragraph | Tag::TableCell => {}
                 Tag::Heading { .. } => flush(&mut inline, &mut blocks),
                 Tag::BlockQuote(_) => {
                     flush(&mut inline, &mut blocks);
@@ -474,7 +477,7 @@ mod tests {
 
     #[test]
     fn plain_text_and_empty_input_are_fine() {
-        assert!(parse("").is_empty());
+        assert_eq!(parse(""), []);
         let b = parse("just text");
         assert_eq!(text(&b[0]), "just text");
     }

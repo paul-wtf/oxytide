@@ -133,6 +133,7 @@ impl Worker {
         }
     }
 
+    #[allow(clippy::needless_pass_by_value, reason = "the thread owns its end of the channel")]
     fn run(mut self, rx: Receiver<DiscordCmd>) {
         loop {
             // sleep until a command arrives or something is due
@@ -256,7 +257,7 @@ impl Worker {
         if let Some(shown) = &self.shown {
             let since = shown.at.elapsed();
             if since < MIN_UPDATE_GAP {
-                self.due = Some(Instant::now() + (MIN_UPDATE_GAP - since));
+                self.due = Some(Instant::now() + MIN_UPDATE_GAP.checked_sub(since).unwrap());
                 return;
             }
         }

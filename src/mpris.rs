@@ -109,7 +109,7 @@ fn micros(secs: f64) -> i64 {
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(|e| e.into_inner())
+    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 struct Root {
@@ -117,6 +117,7 @@ struct Root {
 }
 
 #[zbus::interface(name = "org.mpris.MediaPlayer2")]
+#[allow(clippy::unused_self, clippy::needless_pass_by_value, reason = "D-Bus methods are called on the object and get owned arguments")]
 impl Root {
     fn raise(&self) {
         (self.send)(SysEvent::Show);
@@ -160,6 +161,7 @@ struct Player {
 }
 
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
+#[allow(clippy::unused_self, clippy::needless_pass_by_value, reason = "D-Bus methods are called on the object and get owned arguments")]
 impl Player {
     fn next(&self) {
         (self.send)(SysEvent::Next);
@@ -193,7 +195,10 @@ impl Player {
         }
         (self.send)(SysEvent::SeekTo(position as f64 / 1e6));
     }
-    fn open_uri(&self, _uri: String) {}
+    fn open_uri(&self, uri: String) {
+        // links are opened through the desktop entry, not over MPRIS
+        let _ = uri;
+    }
 
     #[zbus(signal)]
     async fn seeked(emitter: &SignalEmitter<'_>, position: i64) -> zbus::Result<()>;
@@ -227,7 +232,10 @@ impl Player {
         1.0
     }
     #[zbus(property)]
-    fn set_volume(&self, _volume: f64) {}
+    fn set_volume(&self, volume: f64) {
+        // the volume belongs to the app's own slider
+        let _ = volume;
+    }
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
         true
@@ -385,7 +393,7 @@ mod tests {
 
     /// `dbus-run-session -- cargo test mpris::tests::live -- --ignored`, then look at it with `busctl`.
     #[test]
-    #[ignore]
+    #[ignore = "needs a D-Bus session"]
     fn live() {
         let m = Mpris::start(|e| eprintln!("{e:?}")).unwrap();
         m.set_track(Some(NowPlaying { title: "T".into(), artist: "A".into(), duration: 100.0, ..Default::default() }));

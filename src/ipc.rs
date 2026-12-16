@@ -81,7 +81,7 @@ mod imp {
         let user: String = std::env::var("USERNAME").unwrap_or_default().chars().filter(char::is_ascii_alphanumeric).take(64).collect();
         let mut session = 0u32;
         // SAFETY: `session` is a valid place for the answer.
-        unsafe { windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session) };
+        unsafe { windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &raw mut session) };
         format!(r"\\.\pipe\oxytide-{user}-{session}")
     }
 
@@ -148,10 +148,12 @@ mod imp {
 /// with (so the running one may bring its window to the front). True if one took it.
 pub fn forward(message: &str) -> bool {
     #[cfg(target_os = "linux")]
-    let message = match crate::activation::startup_token() {
-        Some(token) => format!("activate {token}\n{message}"),
-        None => message.to_string(),
+    let message: std::borrow::Cow<'_, str> = match crate::activation::startup_token() {
+        Some(token) => format!("activate {token}\n{message}").into(),
+        None => message.into(),
     };
+    #[cfg(not(target_os = "linux"))]
+    let message: std::borrow::Cow<'_, str> = message.into();
     imp::forward(&message)
 }
 

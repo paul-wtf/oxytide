@@ -3,6 +3,7 @@
 mod eq_view;
 mod themes_ui;
 
+use std::fmt::Write as _;
 use std::collections::HashSet;
 
 use crate::lru::Lru;
@@ -108,7 +109,7 @@ fn overlay_brief(t: &Track) -> crate::overlay::Brief {
         artists: t.artist_list().iter().map(|a| a.name.clone()).collect(),
         album: t.album_title(),
         cover: t.cover_url(COVER_NOW).unwrap_or_default(),
-        duration: t.duration as f64,
+        duration: f64::from(t.duration),
         url: t.url.clone().unwrap_or_else(|| format!("https://tidal.com/browse/track/{}", t.id)),
     }
 }
@@ -542,7 +543,7 @@ impl App {
             info_for: None,
             lyrics: None,
             credits: None,
-            lyrics_view: Default::default(),
+            lyrics_view: crate::lyrics::View::default(),
             viz: [0.0; VIZ_BARS],
             viz_ref: -40.0,
             avatar_rect: egui::Rect::NOTHING,
@@ -550,8 +551,8 @@ impl App {
             themes: themes_ui::Themes::load(),
             lib_click: None,
             overlay: crate::overlay::Overlay::new(),
-            cover3d: Default::default(),
-            animated: Default::default(),
+            cover3d: crate::cover3d::Cover3d::default(),
+            animated: crate::animcover::Covers::default(),
             cover_flood_secs: 1.4,
             search_hint: 0,
             track_changed: Instant::now(),
@@ -618,7 +619,7 @@ impl App {
         }
         if let Some(track) = app.cfg.last_track.clone() {
             // Show the last played track; pressing play continues where the last session stopped.
-            app.duration = track.duration as f64;
+            app.duration = f64::from(track.duration);
             if let Some(at) = resume_position(app.cfg.last_position, track.duration) {
                 app.position = at;
                 app.resume = Some((track.id, at));
@@ -631,20 +632,17 @@ impl App {
                 let index = tracks.iter().position(|t| t.id == track.id)?;
                 Some((src, tracks, index))
             });
-            match restored {
-                Some((src, tracks, index)) => {
-                    app.queue = tracks;
-                    app.queue_index = index;
-                    app.playing_from = Some(src);
-                    if app.cfg.shuffle {
-                        app.rebuild_shuffle(index);
-                    }
+            if let Some((src, tracks, index)) = restored {
+                app.queue = tracks;
+                app.queue_index = index;
+                app.playing_from = Some(src);
+                if app.cfg.shuffle {
+                    app.rebuild_shuffle(index);
                 }
-                None => {
-                    app.radio_for = Some(track.id);
-                    if logged_in {
-                        app.net.send(Cmd::Radio { track_id: track.id });
-                    }
+            } else {
+                app.radio_for = Some(track.id);
+                if logged_in {
+                    app.net.send(Cmd::Radio { track_id: track.id });
                 }
             }
             app.current = Some(track);
@@ -724,8 +722,8 @@ impl App {
                 } => {
                     self.cfg.user_picture = picture.clone().unwrap_or_default();
                     self.cfg.user_id = Some(user_id);
-                    self.cfg.user_name = user_name.clone();
-                    self.cfg.country_code = country_code.clone();
+                    self.cfg.user_name.clone_from(&user_name);
+                    self.cfg.country_code.clone_from(&country_code);
                     self.user = Some(User {
                         name: user_name,
                         country: country_code,
@@ -871,13 +869,13 @@ impl App {
                 Ev::SpotifyPlaylist(id) => self.start_import(id),
                 Ev::Open(opened, false) => match opened {
                     Opened::Track(track) => self.play_single(*track),
-                    Opened::Album(album) => self.open_playlist_from(album.as_playlist()),
+                    Opened::Album(album) => self.open_playlist_from(&album.as_playlist()),
                     Opened::Artist(artist) => self.open_artist(artist.id, Some(*artist)),
-                    Opened::Playlist(pl) => self.open_playlist_from(*pl),
+                    Opened::Playlist(pl) => self.open_playlist_from(&pl),
                 },
                 Ev::StreamFailed { track_id, message } => {
                     if self.loading == Some(track_id) {
-                        self.playback_failed(message);
+                        self.playback_failed(&message);
                     }
                 }
                 Ev::SessionExpired => {
@@ -1010,7 +1008,7 @@ impl App {
                 }
                 AudioEv::Error(message) => {
                     if self.loading.is_some() {
-                        self.playback_failed(message);
+                        self.playback_failed(&message);
                     } else {
                         self.toast(message);
                     }
@@ -1077,7 +1075,7 @@ impl App {
     /// The track that was to start could not be played: nothing may keep playing under its
     /// title, and an unavailable track should not stop the music, so go on to the next one
     /// (a few times in a row at most, in case the whole connection is down).
-    fn playback_failed(&mut self, message: String) {
+    fn playback_failed(&mut self, message: &str) {
         if let Some(id) = self.current.as_ref().map(|t| t.id).filter(|id| self.downloads.is_saved(*id)) {
             if message.contains("damaged") {
                 self.downloads.damaged(id);
@@ -1086,7 +1084,7 @@ impl App {
         self.loading = None;
         self.audio.send(AudioCmd::Halt);
         self.stream_failures += 1;
-        let title = self.current.as_ref().map(|t| t.title.clone()).unwrap_or_default();
+        let title = self.current.as_ref().map_or_default(|t| t.title.clone());
         if self.stream_failures <= 3 && self.cfg.repeat != RepeatMode::One && self.nav().next().is_some() {
             self.toast(format!("Can't play “{title}” ({message}), skipping it"));
             self.advance(true);
@@ -1150,7 +1148,7 @@ impl App {
                 self.share_url(format!("https://tidal.com/track/{}", track.id), target);
             }
             TrackAction::OpenArtist(artist) => self.open_artist(artist.id, Some(artist)),
-            TrackAction::OpenAlbum(album) => self.open_playlist_from(album.as_playlist()),
+            TrackAction::OpenAlbum(album) => self.open_playlist_from(&album.as_playlist()),
             TrackAction::PlayNext => {
                 self.queue_insert(track, true);
                 self.toast("Playing next".into());
@@ -1270,8 +1268,8 @@ impl App {
         seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         for i in (1..n).rev() {
             seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             let j = (seed >> 33) as usize % (i + 1);
             order.swap(i, j);
         }
@@ -1297,7 +1295,7 @@ impl App {
         // a song that is picked up again shows its old position while it loads, not 0:00
         self.position = self.start_seek.unwrap_or(0.0);
         self.position_at = Instant::now();
-        self.duration = track.duration as f64;
+        self.duration = f64::from(track.duration);
         self.playing = true;
         self.autoplay = true;
         self.finished = false;
@@ -1345,18 +1343,15 @@ impl App {
             self.send_discord_track(track, None);
             return;
         };
-        match self.album_meta.get(&album_id).cloned() {
-            Some(meta) => self.send_discord_track(track, meta.as_ref()),
-            None => {
-                if self.album_asked.len() >= METADATA_ENTRIES {
-                    self.album_asked.clear();
-                }
-                if self.album_asked.insert(album_id) {
-                    self.net.send(Cmd::AlbumInfo { id: album_id });
-                }
-                self.discord_wait = Some((track.id, Instant::now()));
-                self.discord.send(DiscordCmd::Hold(true));
+        if let Some(meta) = self.album_meta.get(&album_id).cloned() { self.send_discord_track(track, meta.as_ref()) } else {
+            if self.album_asked.len() >= METADATA_ENTRIES {
+                self.album_asked.clear();
             }
+            if self.album_asked.insert(album_id) {
+                self.net.send(Cmd::AlbumInfo { id: album_id });
+            }
+            self.discord_wait = Some((track.id, Instant::now()));
+            self.discord.send(DiscordCmd::Hold(true));
         }
     }
 
@@ -1366,9 +1361,9 @@ impl App {
         crate::presence::Info {
             title: track.title.clone(),
             artist: track.artist_name(),
-            main_artist: artists.first().map(|a| a.name.clone()).unwrap_or_default(),
+            main_artist: artists.first().map_or_default(|a| a.name.clone()),
             album: track.album_title(),
-            duration: track.duration as i64,
+            duration: i64::from(track.duration),
             track_no: track.track_number.unwrap_or(0),
             quality: self.discord_quality.clone(),
             explicit: track.explicit.unwrap_or(false),
@@ -1418,12 +1413,12 @@ impl App {
 
     /// The album's details arrived (or did not): send the waiting song now.
     fn album_meta_known(&mut self, id: u64, meta: Option<crate::presence::AlbumMeta>) {
-        self.album_meta.insert(id, meta.clone(), 1);
         let waiting = self.discord_wait.map(|(t, _)| t);
         if let Some(track) = self.current.clone().filter(|t| Some(t.id) == waiting && t.album.as_ref().map(|a| a.id) == Some(id)) {
             self.discord_wait = None;
             self.send_discord_track(&track, meta.as_ref());
         }
+        self.album_meta.insert(id, meta, 1);
     }
 
     /// The track `advance` would pick next, without moving there:
@@ -1659,14 +1654,13 @@ impl App {
     fn current_loc(&self) -> Loc {
         match self.view {
             View::Search => Loc::Search,
-            View::Artist => self.current_artist.map(Loc::Artist).unwrap_or(Loc::Home),
+            View::Artist => self.current_artist.map_or(Loc::Home, Loc::Artist),
             View::Import => Loc::Import(self.import_job),
             View::Rewind => Loc::Rewind,
             View::Playlists => self
                 .open_playlist
                 .clone()
-                .map(Loc::Playlist)
-                .unwrap_or(Loc::Home),
+                .map_or(Loc::Home, Loc::Playlist),
         }
     }
 
@@ -1792,6 +1786,7 @@ impl App {
     }
 
     /// Bring the open window to the front with a token from the compositor (Wayland).
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_self, reason = "only Wayland needs a token"))]
     fn activate_window(&mut self) {
         #[cfg(target_os = "linux")]
         if let (Some(surface), Some(token)) = (self.surface, self.activation_token.take()) {
@@ -1868,9 +1863,9 @@ impl App {
                 urls.extend(next.cover_url(750));
             }
         }
-        urls.extend(self.playlists.iter().filter_map(|p| p.cover_url()));
+        urls.extend(self.playlists.iter().filter_map(super::model::Playlist::cover_url));
         for (_, list) in &self.home {
-            urls.extend(list.iter().filter_map(|p| p.cover_url()));
+            urls.extend(list.iter().filter_map(super::model::Playlist::cover_url));
         }
         if let Some(open) = &self.open_playlist {
             urls.extend(open.cover.clone());
@@ -1885,6 +1880,7 @@ impl App {
     }
 
     /// Where the animated cover of a track comes from, if its album has one.
+    #[allow(clippy::unused_self, reason = "the demo build answers from the app's state")]
     fn video_source(&self, track: &Track) -> Option<String> {
         let id = track.album.as_ref()?.video_cover.clone()?;
         #[cfg(debug_assertions)]
@@ -1973,7 +1969,7 @@ impl App {
         let started = *self.update.started.get_or_insert_with(Instant::now);
         let due = match self.update.last_check {
             None => started.elapsed() > Duration::from_secs(4),
-            Some(at) => at.elapsed() > Duration::from_secs(6 * 3600),
+            Some(at) => at.elapsed() > Duration::from_hours(6),
         };
         if self.cfg.check_updates && due && self.update.status != UpdateStatus::Checking && update::supported() {
             self.update.last_check = Some(Instant::now());
@@ -2102,7 +2098,7 @@ impl App {
                     artist: t.artist_name(),
                     album: t.album_title(),
                     cover_url: t.cover_url(COVER_NOW).unwrap_or_default(),
-                    duration: t.duration as f64,
+                    duration: f64::from(t.duration),
                 });
                 self.system.set_track(now);
             }
@@ -2703,9 +2699,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let title = current
-                    .as_ref()
-                    .map(|t| t.title.clone())
-                    .unwrap_or_else(|| "Nothing playing".to_string());
+                    .as_ref().map_or_else(|| "Nothing playing".to_string(), |t| t.title.clone());
                 ui.add(egui::Label::new(RichText::new(title).strong().size(15.0)).truncate());
                 if let Some(track) = &current {
                     want_artist = artist_links(ui, &track.artist_list(), 13.0, TEXT_DIM);
@@ -2783,7 +2777,7 @@ impl App {
                     self.scrubbing = true;
                 }
                 if resp.changed() {
-                    self.scrub = t as f64 * self.duration;
+                    self.scrub = f64::from(t) * self.duration;
                 }
                 if resp.drag_stopped() {
                     self.scrubbing = false;
@@ -3021,7 +3015,7 @@ impl App {
         let Some(at) = self.search_pending else { return };
         let wait = Duration::from_millis(350);
         if at.elapsed() < wait {
-            ctx.request_repaint_after(wait - at.elapsed());
+            ctx.request_repaint_after(wait.checked_sub(at.elapsed()).unwrap());
             return;
         }
         self.search_pending = None;
@@ -3334,7 +3328,7 @@ impl App {
                     let name = pl.creator.and_then(|c| c.name).unwrap_or_default();
                     self.open_artist(id, Some(Artist { id, name, picture: None }));
                 }
-                None => self.open_playlist_from(pl),
+                None => self.open_playlist_from(&pl),
             },
             PlAction::Share(target) => {
                 if let Some((kind, id)) = pl.uuid.split_once(':') {
@@ -3372,7 +3366,7 @@ impl App {
                     .map(|img| {
                         let img = img.thumbnail(256, 256).to_rgba8();
                         let size = [img.width() as usize, img.height() as usize];
-                        ctx.load_texture("cover_preview", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), Default::default())
+                        ctx.load_texture("cover_preview", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::default())
                     });
                 *cover = Some(path);
             }
@@ -3396,18 +3390,15 @@ impl App {
                             let shown = match (&self.cover_preview, &cover) {
                                 (Some(tex), Some(_)) => Some(tex.id()),
                                 _ if remove => None,
-                                _ => current.as_deref().and_then(|u| self.textures.get(u)).map(|t| t.id()),
+                                _ => current.as_deref().and_then(|u| self.textures.get(u)).map(eframe::egui::TextureHandle::id),
                             };
-                            match shown {
-                                Some(id) => {
-                                    egui::Image::new(egui::load::SizedTexture::new(id, rect.size()))
-                                        .corner_radius(10.0)
-                                        .paint_at(ui, rect);
-                                }
-                                None => {
-                                    ui.painter().rect_filled(rect, 10.0, CARD_HOVER);
-                                    ui::paint_icon(ui.painter(), rect.center(), icons::IMAGE, 30.0, TEXT_DIM, egui::FontFamily::Proportional);
-                                }
+                            if let Some(id) = shown {
+                                egui::Image::new(egui::load::SizedTexture::new(id, rect.size()))
+                                    .corner_radius(10.0)
+                                    .paint_at(ui, rect);
+                            } else {
+                                ui.painter().rect_filled(rect, 10.0, CARD_HOVER);
+                                ui::paint_icon(ui.painter(), rect.center(), icons::IMAGE, 30.0, TEXT_DIM, egui::FontFamily::Proportional);
                             }
                             if resp.hovered() {
                                 ui.painter().rect_filled(rect, 10.0, Color32::from_black_alpha(90));
@@ -3530,14 +3521,14 @@ impl App {
                 let description = description.trim().to_string();
                 for pl in &mut self.playlists {
                     if pl.uuid == uuid {
-                        pl.title = title.clone();
+                        pl.title.clone_from(&title);
                         pl.description = Some(description.clone());
                     }
                 }
                 if let Some(open) = &mut self.open_playlist {
                     if open.uuid == uuid {
-                        open.title = title.clone();
-                        open.description = description.clone();
+                        open.title.clone_from(&title);
+                        open.description.clone_from(&description);
                     }
                 }
                 // TIDAL needs a few seconds to process a new cover: show the
@@ -3545,7 +3536,7 @@ impl App {
                 if let (Some(_), Some(tex)) = (&cover, self.cover_preview.take()) {
                     let key = format!(
                         "https://local-cover.invalid/{uuid}/{}",
-                        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+                        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
                     );
                     self.insert_texture(key.clone(), tex);
                     for pl in &mut self.playlists {
@@ -3595,7 +3586,7 @@ impl App {
         }
     }
 
-    fn open_playlist_from(&mut self, pl: Playlist) {
+    fn open_playlist_from(&mut self, pl: &Playlist) {
         let cached = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid))
             .or_else(|| self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone()));
         let same = self.view == View::Playlists
@@ -4172,7 +4163,7 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let tabs = [("Lyrics", NowTab::Lyrics), ("Credits", NowTab::Credits)];
-                let selected = if self.now_tab == NowTab::Lyrics { 0 } else { 1 };
+                let selected = usize::from(self.now_tab != NowTab::Lyrics);
                 let labels: Vec<&str> = tabs.iter().map(|(l, _)| *l).collect();
                 if let Some(i) = ui::segmented(ui, egui::Id::new("now_tabs"), &labels, selected) {
                     self.now_tab = tabs[i].1;
@@ -4200,8 +4191,8 @@ impl App {
             Some(u) if self.textures.contains_key(u) => Some(u.clone()),
             _ => track.cover_url(COVER_NOW),
         };
-        let best = self.animated.texture(track.id).or_else(|| big.as_ref().and_then(|u| self.textures.get(u)).map(|t| t.id()));
-        let small = track.cover_url(COVER_NOW).and_then(|u| self.textures.get(&u)).map(|t| t.id());
+        let best = self.animated.texture(track.id).or_else(|| big.as_ref().and_then(|u| self.textures.get(u)).map(eframe::egui::TextureHandle::id));
+        let small = track.cover_url(COVER_NOW).and_then(|u| self.textures.get(&u)).map(eframe::egui::TextureHandle::id);
         let age = self.track_changed.elapsed().as_secs_f32();
         let textures = &self.textures;
         self.cover3d.reflection = self.cfg.cover_reflection;
@@ -4293,7 +4284,7 @@ impl App {
             });
             return None;
         }
-        let id = self.current.as_ref().map(|t| t.id).unwrap_or(0);
+        let id = self.current.as_ref().map_or(0, |t| t.id);
         if self.lyrics_view.track != Some(id) {
             self.lyrics_view.set(id, &lyrics.synced, self.duration);
         }
@@ -4309,7 +4300,7 @@ impl App {
         } else {
             0.0
         };
-        self.position + ahead - 0.06 + self.cfg.lyric_offset_ms as f64 / 1000.0
+        self.position + ahead - 0.06 + f64::from(self.cfg.lyric_offset_ms) / 1000.0
     }
 
     /// Songwriters, performers and crew; returns a clicked person who has an artist page.
@@ -4594,9 +4585,7 @@ impl App {
                 } else {
                     devices
                         .iter()
-                        .find(|d| d.id == self.cfg.output_device)
-                        .map(|d| d.label.clone())
-                        .unwrap_or_else(|| self.cfg.output_device.clone())
+                        .find(|d| d.id == self.cfg.output_device).map_or_else(|| self.cfg.output_device.clone(), |d| d.label.clone())
                 };
                 let mut picked: Option<String> = None;
                 egui::ComboBox::from_id_salt("settings_device")
@@ -4618,7 +4607,7 @@ impl App {
                         }
                     });
                 if let Some(device) = picked {
-                    self.cfg.output_device = device.clone();
+                    self.cfg.output_device.clone_from(&device);
                     self.audio.send(AudioCmd::SetDevice(device));
                     self.touch();
                 }
@@ -4801,11 +4790,11 @@ impl App {
                         3 => &mut format.hover,
                         _ => &mut format.button_label,
                     };
-                    text.push_str(&format!("{{{name}}}"));
+                    let _ = write!(text, "{{{name}}}");
                 }
                 ui.add_space(8.0);
                 if action_button(ui, icons::ARROW_COUNTER_CLOCKWISE, "Reset to the defaults", false).clicked() {
-                    self.cfg.discord_format = Default::default();
+                    self.cfg.discord_format = crate::presence::DiscordFormat::default();
                 }
                 if self.cfg.discord_format != before {
                     self.discord.send(DiscordCmd::SetFormat(self.cfg.discord_format.clone()));
@@ -4816,7 +4805,7 @@ impl App {
                 ui.add_space(14.0);
                 let info = match &self.current {
                     Some(track) => {
-                        let meta = track.album.as_ref().and_then(|a| self.album_meta.get(&a.id)).and_then(|m| m.clone());
+                        let meta = track.album.as_ref().and_then(|a| self.album_meta.get(&a.id)).and_then(std::clone::Clone::clone);
                         self.presence_info(track, meta.as_ref())
                     }
                     None => crate::presence::Info {
@@ -5638,7 +5627,7 @@ impl eframe::App for App {
         }
         // a theme file sets the colours itself (and with `follow_cover` still follows the cover)
         let custom = self.custom_theme().cloned();
-        let follow = custom.as_ref().map_or(true, |c| c.follow_cover);
+        let follow = custom.as_ref().is_none_or(|c| c.follow_cover);
         let (target, target_theme) = match &custom {
             Some(c) => {
                 let cover = if c.follow_cover { palette } else { None };
@@ -5712,7 +5701,7 @@ impl eframe::App for App {
             self.wall_t = (self.wall_t + dt / self.bg_glide.secs().max(0.8)).min(1.0);
             ctx.request_repaint();
         }
-        let tex = |u: &Option<String>| u.as_ref().and_then(|u| self.blur_tex.get(u)).map(|t| t.id());
+        let tex = |u: &Option<String>| u.as_ref().and_then(|u| self.blur_tex.get(u)).map(eframe::egui::TextureHandle::id);
         let backdrop = use_cover_backdrop;
         ui::paint_song_wallpaper(
             ctx,
@@ -5761,7 +5750,7 @@ impl eframe::App for App {
                 section(ui, "header", header, None, egui::Vec2::ZERO, |ui| self.header(ui, full));
                 if show_player {
                     section(ui, "player", player, Some(ui::panel()), egui::vec2(18.0, 10.0), |ui| {
-                        self.player_bar(ui)
+                        self.player_bar(ui);
                     });
                 }
                 if logged_in && !full {
@@ -6043,7 +6032,7 @@ fn group_thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -6692,14 +6681,14 @@ fn paint_liked_art(painter: &egui::Painter, rect: egui::Rect, radius: f32, dim: 
         let v = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
         let lerp = |x: Color32, y: Color32, t: f32| {
             Color32::from_rgb(
-                (x.r() as f32 + (y.r() as f32 - x.r() as f32) * t) as u8,
-                (x.g() as f32 + (y.g() as f32 - x.g() as f32) * t) as u8,
-                (x.b() as f32 + (y.b() as f32 - x.b() as f32) * t) as u8,
+                (f32::from(x.r()) + (f32::from(y.r()) - f32::from(x.r())) * t) as u8,
+                (f32::from(x.g()) + (f32::from(y.g()) - f32::from(x.g())) * t) as u8,
+                (f32::from(x.b()) + (f32::from(y.b()) - f32::from(x.b())) * t) as u8,
             )
         };
         let c = lerp(lerp(a, mid, u), lerp(mid, b, u), v);
-        let keep = 1.0 - dim as f32 / 255.0;
-        Color32::from_rgb((c.r() as f32 * keep) as u8, (c.g() as f32 * keep) as u8, (c.b() as f32 * keep) as u8)
+        let keep = 1.0 - f32::from(dim) / 255.0;
+        Color32::from_rgb((f32::from(c.r()) * keep) as u8, (f32::from(c.g()) * keep) as u8, (f32::from(c.b()) * keep) as u8)
     };
     // outline of the rounded rectangle, as a fan around the centre
     let r = radius.min(rect.width() * 0.5).max(0.0);
@@ -7023,24 +7012,23 @@ fn library_row(
     child.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(fade(TEXT_DIM))).truncate());
 
     resp.context_menu(|ui| playlist_menu(ui, st, &mut action));
-    if action.is_none() {
-        if resp.clicked() {
+    if action.is_none()
+        && resp.clicked() {
             action = Some(PlAction::Open);
         }
-    }
     action
 }
 
 /// Something different on every call (the clock's sub-second part).
 fn clock_seed() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
 /// A pseudo-random number in `0..n` (`0` for `n <= 1`).
 /// Where to continue a song from after a restart: not for the first seconds (just start over) and
 /// not for the last ones (it was over).
 fn resume_position(saved: f64, duration: u32) -> Option<f64> {
-    (duration > 0 && saved.is_finite() && saved > 2.0 && saved < duration as f64 - 3.0).then_some(saved)
+    (duration > 0 && saved.is_finite() && saved > 2.0 && saved < f64::from(duration) - 3.0).then_some(saved)
 }
 
 /// 1.4 GB, 320 MB …
@@ -7105,7 +7093,7 @@ fn random_below(n: usize) -> usize {
     if n <= 1 {
         return 0;
     }
-    let mixed = clock_seed().wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mixed = clock_seed().wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
     (mixed >> 33) as usize % n
 }
 
@@ -7279,7 +7267,7 @@ mod debug_shot {
                 };
                 if let Some(n) = self.shot.open {
                     if let Some(pl) = self.all_playlists().get(n).cloned() {
-                        self.open_playlist_from(pl);
+                        self.open_playlist_from(&pl);
                     }
                 }
                 self.settings_open = self.shot.settings;
@@ -7330,7 +7318,7 @@ mod debug_shot {
                     self.queue = tracks;
                     self.queue_index = 1.min(self.queue.len() - 1);
                     let track = self.queue[self.queue_index].clone();
-                    self.duration = track.duration as f64;
+                    self.duration = f64::from(track.duration);
                     self.position = self.shot.at;
                     self.current = Some(track);
                     self.playing = true;
@@ -7371,7 +7359,7 @@ mod debug_shot {
                     self.shot.skipped = true;
                     self.queue_index = (self.queue_index + self.shot.skip_by).min(self.queue.len() - 1);
                     let track = self.queue[self.queue_index].clone();
-                    self.duration = track.duration as f64;
+                    self.duration = f64::from(track.duration);
                     self.position = 0.0;
                     self.position_at = Instant::now();
                     self.current = Some(track);
@@ -7394,7 +7382,7 @@ mod debug_shot {
             let wait = std::env::var("OXYTIDE_SHOT_WAIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(6);
             if !self.shot.requested && started.elapsed() > Duration::from_secs(wait) {
                 self.shot.requested = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             }
             let image = ctx.input(|i| {
                 i.raw.events.iter().find_map(|e| match e {
@@ -7404,7 +7392,7 @@ mod debug_shot {
             });
             if let Some(image) = image {
                 let [w, h] = image.size;
-                let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+                let rgba: Vec<u8> = image.pixels.iter().flat_map(eframe::egui::Color32::to_array).collect();
                 if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, rgba) {
                     let _ = buf.save(&path);
                 }
@@ -7471,8 +7459,7 @@ mod tests {
             },
             egui::Event::Text("search".into()),
         ];
-        let mut input = egui::RawInput::default();
-        input.events = ordinary.clone();
+        let mut input = egui::RawInput { events: ordinary.clone(), ..Default::default() };
         input.events.insert(1, button_event(egui::PointerButton::Extra2, true));
         input.events.insert(2, button_event(egui::PointerButton::Extra2, false));
         input.events.push(button_event(egui::PointerButton::Extra1, true));

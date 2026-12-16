@@ -105,15 +105,13 @@ pub fn parse_embed(html: &str) -> Result<Embed> {
     let mut tracks: Vec<ImportTrack> = entity
         .get("trackList")
         .and_then(Value::as_array)
-        .map(|list| list.iter().filter_map(import_track).collect())
-        .unwrap_or_default();
+        .map_or_default(|list| list.iter().filter_map(import_track).collect());
     // a single track has no list: the entity is the track
     if tracks.is_empty() && entity.get("type").and_then(Value::as_str) == Some("track") {
         let artists = entity
             .get("artists")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|x| text(x.get("name"))).collect::<Vec<_>>().join(", "))
-            .unwrap_or_default();
+            .map_or_default(|a| a.iter().filter_map(|x| text(x.get("name"))).collect::<Vec<_>>().join(", "));
         tracks.push(ImportTrack {
             title: name.clone(),
             artists,
@@ -121,7 +119,7 @@ pub fn parse_embed(html: &str) -> Result<Embed> {
         });
     }
     let subtitle = if entity.get("type").and_then(Value::as_str) == Some("track") {
-        tracks.first().map(|t| t.artists.clone()).unwrap_or_default()
+        tracks.first().map_or_default(|t| t.artists.clone())
     } else {
         text(entity.get("subtitle")).unwrap_or_default()
     };
@@ -228,7 +226,7 @@ fn score(src: &ImportTrack, cand: &Track) -> f32 {
     if title == 0.0 || artist == 0.0 {
         return 0.0;
     }
-    let diff = (src.duration as i64 - cand.duration as i64).unsigned_abs();
+    let diff = (i64::from(src.duration) - i64::from(cand.duration)).unsigned_abs();
     let duration = match diff {
         0..=2 => 1.5,
         3..=5 => 0.75,
@@ -260,11 +258,7 @@ pub fn best_album(name: &str, artist: &str, candidates: &[Album]) -> Option<usiz
             0
         } else if title == name {
             3
-        } else if title.contains(&name) || name.contains(&title) {
-            1
-        } else {
-            0
-        };
+        } else { u32::from(title.contains(&name) || name.contains(&title)) };
         if title_score == 0 {
             continue;
         }
@@ -389,7 +383,7 @@ mod tests {
 
     /// Manual check against the real services: `cargo test live_import -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "needs the network"]
     fn live_import() {
         let cfg = crate::config::Settings::load();
         let tokens = crate::tidal::Tokens {

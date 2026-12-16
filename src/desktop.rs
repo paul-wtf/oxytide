@@ -4,7 +4,7 @@
 /// The app icon (window, taskbar, launcher).
 pub const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
-/// The file that starts this program: the AppImage itself (its mount point
+/// The file that starts this program: the `AppImage` itself (its mount point
 /// disappears when it quits), or the executable.
 fn launcher_path() -> Option<std::path::PathBuf> {
     match std::env::var_os("APPIMAGE") {
@@ -43,8 +43,10 @@ pub fn set_link_handler(enabled: bool) {
         desktop_quote(&exe.to_string_lossy()),
         actions = [("PlayPause", "Play/Pause", "--play-pause"), ("Next", "Next", "--next"), ("Previous", "Previous", "--previous"), ("Show", "Show window", "--show"), ("Quit", "Quit", "--quit")]
             .iter()
-            .map(|(id, name, flag)| format!("\n[Desktop Action {id}]\nName={name}\nExec=\"{}\" {flag}\n", desktop_quote(&exe.to_string_lossy())))
-            .collect::<String>()
+            .fold(String::new(), |mut all, (id, name, flag)| {
+                let _ = std::fmt::Write::write_fmt(&mut all, format_args!("\n[Desktop Action {id}]\nName={name}\nExec=\"{}\" {flag}\n", desktop_quote(&exe.to_string_lossy())));
+                all
+            })
     );
     install_icon();
     let changed = std::fs::read_to_string(&path).map_or(true, |old| old != content);
@@ -182,7 +184,7 @@ pub mod windows {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             let scaled = |metric: i32| GetSystemMetrics(metric).max(16) * dpi / 96;
             for (which, size) in [(1usize, scaled(SM_CXICON)), (0usize, scaled(SM_CXSMICON))] {
-                let icon = LoadImageW(module, 1 as *const u16, IMAGE_ICON, size, size, 0);
+                let icon = LoadImageW(module, std::ptr::without_provenance::<u16>(1), IMAGE_ICON, size, size, 0);
                 if !icon.is_null() {
                     SendMessageW(hwnd, WM_SETICON, which, icon as isize);
                 }
@@ -237,7 +239,7 @@ pub mod windows {
     pub fn register_uninstall() {
         let Some(exe) = super::current_exe() else { return };
         let exe = exe.to_string_lossy().into_owned();
-        let dir = std::path::Path::new(&exe).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        let dir = std::path::Path::new(&exe).parent().map_or_else(String::new, |d| d.to_string_lossy().into_owned());
         let quoted = format!("\"{exe}\"");
         for (name, value) in [
             ("DisplayName", "Oxytide".to_string()),
@@ -293,7 +295,7 @@ pub mod windows {
         let script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:OXYTIDE_LINK); \
                       $s.TargetPath = $env:OXYTIDE_EXE; $s.WorkingDirectory = $env:OXYTIDE_DIR; \
                       $s.IconLocation = $env:OXYTIDE_EXE + ',0'; $s.Description = 'A simple, native TIDAL client'; $s.Save()";
-        let dir = exe.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        let dir = exe.parent().map_or_else(String::new, |d| d.to_string_lossy().into_owned());
         let made = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
             .env("OXYTIDE_LINK", &link)

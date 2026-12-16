@@ -5,6 +5,7 @@
 //! and replaces the running program. Windows can't overwrite a running exe,
 //! but it can rename it, so the old file is moved aside first.
 
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -180,7 +181,7 @@ fn asset_name() -> Option<&'static str> {
     }
 }
 
-/// The file that gets replaced: the AppImage itself, or the program.
+/// The file that gets replaced: the `AppImage` itself, or the program.
 fn target_path() -> Result<PathBuf> {
     match std::env::var_os("APPIMAGE") {
         Some(p) if cfg!(target_os = "linux") => Ok(PathBuf::from(p)),
@@ -210,6 +211,9 @@ pub fn supported() -> bool {
     asset_name().is_some()
 }
 
+/// The program is some tens of MB; anything far larger is not it (and must not fill the memory).
+const MAX_BYTES: u64 = 512 * 1024 * 1024;
+
 fn download(asset: &Asset, progress: impl Fn(f32)) -> Result<Vec<u8>> {
     // only ever fetch from GitHub, and only what can be checked
     if !reqwest::Url::parse(&asset.url).is_ok_and(|u| from_github(&u)) {
@@ -222,14 +226,12 @@ fn download(asset: &Asset, progress: impl Fn(f32)) -> Result<Vec<u8>> {
     if !resp.status().is_success() {
         bail!("Download failed ({})", resp.status());
     }
-    // the program is some tens of MB; anything far larger is not it (and must not fill the memory)
-    const MAX_BYTES: u64 = 512 * 1024 * 1024;
     let total = resp.content_length().unwrap_or(asset.size).max(1);
     if total > MAX_BYTES || asset.size > MAX_BYTES {
         bail!("The download is unexpectedly large");
     }
     let mut bytes = Vec::with_capacity(total as usize);
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     let mut last = 0.0f32;
     loop {
         let n = resp.read(&mut buf).context("Download interrupted")?;
@@ -249,7 +251,10 @@ fn download(asset: &Asset, progress: impl Fn(f32)) -> Result<Vec<u8>> {
     if asset.size > 0 && bytes.len() as u64 != asset.size {
         bail!("The download is incomplete");
     }
-    let actual = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let actual = Sha256::digest(&bytes).iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    });
     if actual != expected {
         bail!("The download is corrupt (checksum mismatch)");
     }

@@ -34,7 +34,7 @@ use output::{MixCmd, MixEv, Output, Slot};
 /// How loud a song is mastered (from TIDAL), for volume normalization.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Loudness {
-    /// ReplayGain: how much to change the level so songs sound equally loud (dB).
+    /// `ReplayGain`: how much to change the level so songs sound equally loud (dB).
     pub gain_db: f32,
     /// The loudest sample (1.0 = full scale); the gain never pushes it past that.
     pub peak: f32,
@@ -75,7 +75,7 @@ pub enum AudioCmd {
         quality: String,
         loudness: Option<Loudness>,
     },
-    /// Make all songs about equally loud (ReplayGain), or play them as mastered.
+    /// Make all songs about equally loud (`ReplayGain`), or play them as mastered.
     SetNormalize(bool),
     ClearPreload,
     /// Silence whatever plays right now (a skip is under way) without closing the device.
@@ -551,8 +551,8 @@ fn route(sink: String, out: &Output) {
     }
 }
 
-/// The index of this process's playback stream, as `pactl` lists it. Through PipeWire's ALSA
-/// plugin the process id is on the stream's client, under PulseAudio on the stream itself.
+/// The index of this process's playback stream, as `pactl` lists it. Through `PipeWire`'s ALSA
+/// plugin the process id is on the stream's client, under `PulseAudio` on the stream itself.
 #[cfg(target_os = "linux")]
 fn our_sink_input(pid: &str) -> Option<String> {
     let list = |what: &str| -> Option<Vec<serde_json::Value>> {
@@ -582,7 +582,7 @@ pub struct OutputDevice {
 const CPAL_PREFIX: &str = "cpal:";
 
 /// Output devices with their real names. On PipeWire/PulseAudio systems these are
-/// the sinks ("GoXLRMini Music", …); otherwise the raw cpal devices are listed.
+/// the sinks ("`GoXLRMini` Music", …); otherwise the raw cpal devices are listed.
 pub fn list_devices() -> Vec<OutputDevice> {
     let sinks = list_sinks();
     if !sinks.is_empty() {
@@ -591,7 +591,7 @@ pub fn list_devices() -> Vec<OutputDevice> {
     let host = cpal::default_host();
     let mut seen = std::collections::HashSet::new();
     host.output_devices()
-        .map(|devices| {
+        .map_or_default(|devices| {
             devices
                 .filter_map(|d| d.description().ok())
                 .filter(|desc| seen.insert(desc.to_string()))
@@ -601,10 +601,9 @@ pub fn list_devices() -> Vec<OutputDevice> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
-/// The name Windows shows for the device ("Music (GoXLR Mini)"), without the
+/// The name Windows shows for the device ("Music (`GoXLR` Mini)"), without the
 /// type and interface suffixes cpal appends ("[Virtual] via Line").
 fn device_label(desc: &cpal::DeviceDescription) -> String {
     let name = desc.name().to_string();
@@ -630,7 +629,7 @@ fn list_sinks() -> Vec<OutputDevice> {
     };
     value
         .as_array()
-        .map(|sinks| {
+        .map_or_default(|sinks| {
             sinks
                 .iter()
                 .filter_map(|sink| {
@@ -645,7 +644,6 @@ fn list_sinks() -> Vec<OutputDevice> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 

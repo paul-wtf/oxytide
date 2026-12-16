@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, RichText};
 
-use super::*;
+use super::{App, settings_group, TEXT_DIM, pill, ui, icons, open_url};
 use crate::theme_file::{self, CustomTheme};
 
 /// The theme files found in the themes folder, and the ones that could not be read.

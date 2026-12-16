@@ -361,8 +361,7 @@ impl App {
                 hovered_info = Some((i, node.clone()));
             }
         }
-        for i in 0..NUM_BANDS {
-            let band = self.cfg.eq.bands[i];
+        for (i, &band) in self.cfg.eq.bands.iter().enumerate().take(NUM_BANDS) {
             let gain = if band.kind.has_gain() { band.gain_db } else { 0.0 };
             let pos = pos2(x_of(band.freq), y_of(gain));
             let color = band_color(i);
@@ -510,7 +509,7 @@ impl App {
                     ui.label(RichText::new("Preamp").size(11.5).color(TEXT_DIM));
                     let auto = self.cfg.eq.auto_gain_db(self.eq_shared.sample_rate().max(8000.0));
                     if self.cfg.eq.auto_headroom && enabled {
-                        ui.label(RichText::new(format!("auto {:.1}", auto)).size(10.5).color(TEXT_DIM));
+                        ui.label(RichText::new(format!("auto {auto:.1}")).size(10.5).color(TEXT_DIM));
                     }
                 });
 

@@ -3,8 +3,8 @@
 //! - Media keys and the "now playing" widgets of the desktop go through
 //!   `mpris` on Linux (KDE, GNOME, Noctalia, Waybar's `mpris` module,
 //!   `playerctl`, …) and the System Media Transport Controls on Windows.
-//! - The tray icon is a StatusNotifierItem on Linux (KDE, Waybar, GNOME with
-//!   the AppIndicator extension, …) and a notification-area icon on Windows.
+//! - The tray icon is a `StatusNotifierItem` on Linux (KDE, Waybar, GNOME with
+//!   the `AppIndicator` extension, …) and a notification-area icon on Windows.
 //!
 //! Everything reports back as [`SysEvent`]s, which the app polls once per
 //! frame; the senders wake the UI so it also reacts while hidden.
@@ -320,7 +320,7 @@ mod media {
 
 #[cfg(target_os = "linux")]
 mod tray {
-    //! StatusNotifierItem over D-Bus (no GTK needed).
+    //! `StatusNotifierItem` over D-Bus (no GTK needed).
 
     use ksni::menu::{MenuItem, StandardItem};
     use ksni::TrayMethods;
@@ -348,7 +348,7 @@ mod tray {
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
             let Some((mut data, width, height)) = icon_rgba(64) else { return Vec::new() };
             // RGBA → ARGB32 (network byte order)
-            for px in data.chunks_exact_mut(4) {
+            for px in data.as_chunks_mut::<4>().0 {
                 px.rotate_right(1);
             }
             vec![ksni::Icon { width: width as i32, height: height as i32, data }]
@@ -409,7 +409,7 @@ mod tray {
                             log::info!("no StatusNotifierItem host ({e}); trying the X11 tray");
                             let clicks = notifier.clone();
                             let xembed = icon_rgba(crate::xembed::ICON_SIZE).ok_or_else(|| "no icon".to_string()).and_then(|(rgba, _, _)| {
-                                crate::xembed::XEmbedTray::start(rgba, move |click| {
+                                crate::xembed::XEmbedTray::start(&rgba, move |click| {
                                     clicks.send(match click {
                                         crate::xembed::Click::Window => SysEvent::ToggleWindow,
                                         crate::xembed::Click::PlayPause => SysEvent::Toggle,

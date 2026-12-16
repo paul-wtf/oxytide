@@ -120,7 +120,7 @@ impl Overlay {
             std::thread::sleep(Duration::from_millis(60));
             bound = TcpListener::bind(addr);
         }
-        match bound.and_then(|l| l.set_nonblocking(true).map(|_| l)) {
+        match bound.and_then(|l| l.set_nonblocking(true).map(|()| l)) {
             Ok(listener) => {
                 let stop = Arc::new(AtomicBool::new(false));
                 let (shared, flag) = (self.shared.clone(), stop.clone());
@@ -152,7 +152,7 @@ impl Overlay {
             s.playing = playing;
             s.position = position;
             s.at = Some(Instant::now());
-            let url = s.song.as_ref().map(|x| x.now.cover.clone()).unwrap_or_default();
+            let url = s.song.as_ref().map_or_default(|x| x.now.cover.clone());
             if url.is_empty() {
                 s.cover = None;
             } else if s.cover.as_ref().map(|(u, _)| u) != Some(&url) {
@@ -183,6 +183,7 @@ impl Drop for Overlay {
 /// network must not start thousands of threads).
 const MAX_CONNECTIONS: usize = 16;
 
+#[allow(clippy::needless_pass_by_value, reason = "the server thread owns what it serves")]
 fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>) {
     let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
@@ -217,7 +218,7 @@ fn handle(mut stream: TcpStream, shared: &Mutex<Shared>) -> std::io::Result<()> 
     if method != "GET" && method != "HEAD" {
         return respond(&mut stream, "405 Method Not Allowed", "text/plain", "", None);
     }
-    let features = shared.lock().map(|s| s.features).unwrap_or_default();
+    let features = shared.lock().map_or_default(|s| s.features);
     let header = |name: &str| {
         request.lines().skip(1).take_while(|l| !l.is_empty()).find_map(|l| {
             let (key, value) = l.split_once(':')?;
@@ -285,14 +286,14 @@ fn fetch_cover(url: &str) -> Option<Cover> {
     let bytes = crate::http::body_blocking(resp, crate::http::MAX_IMAGE).ok()?;
     // a picture, not an error page
     image::guess_format(&bytes).ok()?;
-    Some(Cover { bytes: bytes.to_vec() })
+    Some(Cover { bytes: bytes.clone() })
 }
 
 /// Where the song is now: the last reported position plus the time since.
 fn position_now(s: &Shared) -> f64 {
     let mut position = s.position;
     if s.playing {
-        position += s.at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        position += s.at.map_or(0.0, |t| t.elapsed().as_secs_f64());
     }
     position
 }
@@ -325,9 +326,7 @@ fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &str, cors: O
 fn respond_bytes(stream: &mut TcpStream, status: &str, kind: &str, cors: Option<&str>, body: &[u8]) -> std::io::Result<()> {
     // the origin came from the request: keep it to one header line
     let cors = cors
-        .filter(|o| o.bytes().all(|b| b.is_ascii_graphic()))
-        .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
-        .unwrap_or_else(|| "Vary: Origin\r\n".to_string());
+        .filter(|o| o.bytes().all(|b| b.is_ascii_graphic())).map_or_else(|| "Vary: Origin\r\n".to_string(), |o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"));
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n{cors}Connection: close\r\n\r\n",
@@ -409,7 +408,7 @@ mod tests {
     fn listens_on_all_interfaces_only_when_asked() {
         // this computer's address on the network (skip where there is none)
         let lan = std::net::UdpSocket::bind("0.0.0.0:0")
-            .and_then(|u| u.connect("192.0.2.1:9").map(|_| u))
+            .and_then(|u| u.connect("192.0.2.1:9").map(|()| u))
             .and_then(|u| u.local_addr())
             .map(|a| a.ip());
         let Ok(lan) = lan.map(|ip| ip.to_string()) else { return };
@@ -441,7 +440,7 @@ mod tests {
         o.set_features(Features { page: true, api: true, any_origin: false });
         o.apply(true, 47234, false);
         let ask = |host: &str, origin: Option<&str>| {
-            let origin = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
+            let origin = origin.map_or_else(String::new, |o| format!("Origin: {o}\r\n"));
             raw(47234, &format!("GET /api/now HTTP/1.1\r\nHost: {host}\r\n{origin}\r\n"))
         };
         // OBS, curl: no origin, no CORS header needed

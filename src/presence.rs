@@ -128,8 +128,8 @@ fn value(name: &str, i: &Info) -> Option<String> {
         "release" => release_label(i.meta.kind.as_deref(), &i.album, &i.title),
         "type" => kind_label(i.meta.kind.as_deref(), &i.album, &i.title).to_string(),
         "year" => i.meta.year.clone(),
-        "tracks" => (i.meta.tracks > 0).then(|| i.meta.tracks.to_string()).unwrap_or_default(),
-        "track_no" => (i.track_no > 0).then(|| i.track_no.to_string()).unwrap_or_default(),
+        "tracks" => if i.meta.tracks > 0 { i.meta.tracks.to_string() } else { String::new() },
+        "track_no" => if i.track_no > 0 { i.track_no.to_string() } else { String::new() },
         "duration" => duration(i.duration.max(0)),
         "quality" => quality_label(&i.quality),
         "explicit" => if i.explicit { "Explicit".into() } else { String::new() },
@@ -162,14 +162,11 @@ pub fn render(template: &str, info: &Info) -> String {
                     }
                     name.push(n);
                 }
-                match closed.then(|| value(name.trim().to_lowercase().as_str(), info)).flatten() {
-                    Some(v) => out.push_str(&v),
-                    None => {
-                        out.push('{');
-                        out.push_str(&name);
-                        if closed {
-                            out.push('}');
-                        }
+                if let Some(v) = closed.then(|| value(name.trim().to_lowercase().as_str(), info)).flatten() { out.push_str(&v) } else {
+                    out.push('{');
+                    out.push_str(&name);
+                    if closed {
+                        out.push('}');
                     }
                 }
             }
@@ -195,6 +192,7 @@ pub fn render(template: &str, info: &Info) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use super::*;
 
     fn song() -> Info {
@@ -224,7 +222,10 @@ mod tests {
     #[test]
     fn fills_every_variable() {
         let i = song();
-        let all: String = VARIABLES.iter().map(|(n, _)| format!("{{{n}}}|")).collect();
+        let all: String = VARIABLES.iter().fold(String::new(), |mut all, (n, _)| {
+            let _ = write!(all, "{{{n}}}|");
+            all
+        });
         assert_eq!(
             render(&all, &i),
             "Slow Voltage|Neon Orchard, Kite Harbor|Neon Orchard|Static Bloom|Album: Static Bloom|Album|2024|11|3|3:46|Hi-Res Lossless||"
@@ -273,9 +274,7 @@ mod tests {
 
     #[test]
     fn a_format_survives_the_settings_file_and_older_files_without_it() {
-        let mut f = DiscordFormat::default();
-        f.details = "{title} · {main_artist}".into();
-        f.show_time = false;
+        let f = DiscordFormat { details: "{title} · {main_artist}".into(), show_time: false, ..DiscordFormat::default() };
         let text = serde_json::to_string(&f).unwrap();
         assert_eq!(serde_json::from_str::<DiscordFormat>(&text).unwrap(), f);
         // missing fields fall back to the defaults

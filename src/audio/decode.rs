@@ -492,7 +492,7 @@ pub mod tests {
         out.extend_from_slice(b"data");
         out.extend_from_slice(&data_len.to_le_bytes());
         for i in 0..frames {
-            let s = ((i as f64 * 440.0 * std::f64::consts::TAU / f64::from(rate)).sin() * 16000.0) as i16;
+            let s = ((f64::from(i) * 440.0 * std::f64::consts::TAU / f64::from(rate)).sin() * 16000.0) as i16;
             out.extend_from_slice(&s.to_le_bytes());
             out.extend_from_slice(&((i % 30000) as i16).to_le_bytes());
         }

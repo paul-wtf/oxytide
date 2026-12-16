@@ -22,7 +22,7 @@ pub fn build(synced: &[(f64, String)], duration: f64) -> Vec<Line> {
         .iter()
         .enumerate()
         .map(|(i, (start, text))| {
-            let next = synced.get(i + 1).map(|(t, _)| *t).unwrap_or_else(|| (*start + 6.0).max(duration));
+            let next = synced.get(i + 1).map_or_else(|| (*start + 6.0).max(duration), |(t, _)| *t);
             Line { start: *start, end: next.max(*start + 0.1), words: text.split_whitespace().map(str::to_string).collect() }
         })
         .collect()
@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn lines_end_where_the_next_begins_and_empty_ones_are_breaks() {
-        let lines = build(&[(10.0, "So send a signal".into()), (14.0, "".into()), (20.0, "Next line".into())], 200.0);
+        let lines = build(&[(10.0, "So send a signal".into()), (14.0, String::new()), (20.0, "Next line".into())], 200.0);
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].words, ["So", "send", "a", "signal"]);
         assert!((lines[0].end - 14.0).abs() < 1e-9);

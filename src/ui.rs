@@ -138,14 +138,15 @@ pub fn panel_clear() -> Color32 {
 /// Menus and dialogs: fully opaque.
 pub fn panel_solid() -> Color32 {
     let t = tint();
-    let (r, g, b) = (t.r() as u16 + 3, t.g() as u16 + 3, t.b() as u16 + 4);
+    let (r, g, b) = (u16::from(t.r()) + 3, u16::from(t.g()) + 3, u16::from(t.b()) + 4);
     Color32::from_rgb(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8)
 }
 
+#[allow(clippy::float_cmp, reason = "the largest channel is one of them, exactly")]
 pub fn to_hsl(c: Color32) -> (f32, f32, f32) {
-    let (r, g, b) = (c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0);
+    let (r, g, b) = (f32::from(c.r()) / 255.0, f32::from(c.g()) / 255.0, f32::from(c.b()) / 255.0);
     let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
-    let l = (mx + mn) / 2.0;
+    let l = f32::midpoint(mx, mn);
     if (mx - mn).abs() < 1e-6 {
         return (0.0, 0.0, l);
     }
@@ -179,7 +180,7 @@ pub fn from_hsl(h: f32, s: f32, l: f32) -> Color32 {
 /// WCAG relative luminance.
 pub fn luminance(c: Color32) -> f32 {
     let lin = |v: u8| {
-        let v = v as f32 / 255.0;
+        let v = f32::from(v) / 255.0;
         if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
     };
     0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
@@ -253,7 +254,7 @@ impl<T: Copy + PartialEq> Glide<T> {
             self.from = lerp(self.from, self.goal, self.progress(now));
             self.goal = goal;
             self.secs = secs.max(0.2);
-            self.t0 = now - (head_start as f64).clamp(0.0, self.secs as f64 * 0.6);
+            self.t0 = now - f64::from(head_start).clamp(0.0, f64::from(self.secs) * 0.6);
         }
         lerp(self.from, self.goal, self.progress(now))
     }
@@ -285,7 +286,7 @@ pub const DEFAULT_PALETTE: [Color32; 3] = [
 
 /// A translucent "acrylic" frame: dark glass with a hairline edge.
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    let f = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round().clamp(0.0, 255.0) as u8;
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
@@ -306,7 +307,7 @@ pub fn palette_from_rgba(rgba: &[u8], width: usize, height: usize) -> [Color32; 
             continue;
         }
         let (r, g, b) = (rgba[p], rgba[p + 1], rgba[p + 2]);
-        let (rf, gf, bf) = (r as f32, g as f32, b as f32);
+        let (rf, gf, bf) = (f32::from(r), f32::from(g), f32::from(b));
         let mx = rf.max(gf).max(bf);
         let mn = rf.min(gf).min(bf);
         let sat = if mx <= 0.0 { 0.0 } else { (mx - mn) / mx };
@@ -346,7 +347,7 @@ pub fn palette_from_rgba(rgba: &[u8], width: usize, height: usize) -> [Color32; 
 
 /// Lift a colour to a background-friendly vividness.
 fn vivid(c: Color32) -> Color32 {
-    let (r, g, b) = (c.r() as f32, c.g() as f32, c.b() as f32);
+    let (r, g, b) = (f32::from(c.r()), f32::from(c.g()), f32::from(c.b()));
     let mean = (r + g + b) / 3.0;
     // more saturation …
     let mut out = [
@@ -355,10 +356,10 @@ fn vivid(c: Color32) -> Color32 {
         mean + (b - mean) * 1.35,
     ];
     // … normalised so the brightest channel sits around 185
-    let mx = out.iter().cloned().fold(0.0_f32, f32::max);
+    let mx = out.iter().copied().fold(0.0_f32, f32::max);
     if mx > 1.0 {
         let k = 185.0 / mx;
-        let mn = out.iter().cloned().fold(255.0_f32, f32::min);
+        let mn = out.iter().copied().fold(255.0_f32, f32::min);
         // do not push anything to black: keep a floor
         let floor = 18.0 - mn * k;
         for v in &mut out {
@@ -369,7 +370,7 @@ fn vivid(c: Color32) -> Color32 {
 }
 
 fn color_dist(a: Color32, b: Color32) -> f32 {
-    let d = |x: u8, y: u8| (x as f32 - y as f32).powi(2);
+    let d = |x: u8, y: u8| (f32::from(x) - f32::from(y)).powi(2);
     (d(a.r(), b.r()) + d(a.g(), b.g()) + d(a.b(), b.b())).sqrt()
 }
 
@@ -394,7 +395,7 @@ pub fn blur_thumb(rgba: &[u8], width: usize, height: usize) -> egui::ColorImage 
                 for x in x0..x1 {
                     let p = (y * width + x) * 4;
                     for c in 0..3 {
-                        sum[c] += rgba[p + c] as f32;
+                        sum[c] += f32::from(rgba[p + c]);
                     }
                     cnt += 1.0;
                 }
@@ -458,7 +459,7 @@ pub fn soft_ellipse(painter: &egui::Painter, center: egui::Pos2, radii: egui::Ve
     // (distance from the middle, strength): close to a Gaussian
     const RINGS: [(f32, f32); 6] = [(0.0, 1.0), (0.25, 0.80), (0.5, 0.42), (0.72, 0.16), (0.88, 0.04), (1.0, 0.0)];
     let mut mesh = egui::Mesh::default();
-    let at = |k: f32| Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (color.a() as f32 * k) as u8);
+    let at = |k: f32| Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (f32::from(color.a()) * k) as u8);
     mesh.colored_vertex(center, at(1.0));
     for &(r, k) in RINGS.iter().skip(1) {
         for i in 0..SEGMENTS {
@@ -571,9 +572,9 @@ fn paint_palette_glow(painter: &egui::Painter, rect: Rect, colors: &[Color32; 3]
                 let d = (dx * dx + dy * dy).sqrt() / radius;
                 let w = (1.0 - d).clamp(0.0, 1.0).powi(2);
                 let c = colors[k];
-                r += c.r() as f32 * w;
-                g += c.g() as f32 * w;
-                b += c.b() as f32 * w;
+                r += f32::from(c.r()) * w;
+                g += f32::from(c.g()) * w;
+                b += f32::from(c.b()) * w;
                 a += w;
             }
             let color = Color32::from_rgba_unmultiplied(

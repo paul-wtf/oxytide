@@ -1,4 +1,4 @@
-//! The tray icon for X11 panels without StatusNotifierItem support (the old XEmbed system tray of
+//! The tray icon for X11 panels without `StatusNotifierItem` support (the old `XEmbed` system tray of
 //! i3bar, XFCE, LXDE, …): a small window docked into the panel. Left click shows or hides the
 //! window, middle click plays or pauses. There is no menu: the launcher's actions and the media
 //! controls cover that.
@@ -31,7 +31,7 @@ pub struct XEmbedTray {
 
 impl XEmbedTray {
     /// Dock an icon (`rgba`, `SIZE` square) into the X11 system tray, if there is one.
-    pub fn start(rgba: Vec<u8>, on_click: impl Fn(Click) + Send + 'static) -> Result<Self, String> {
+    pub fn start(rgba: &[u8], on_click: impl Fn(Click) + Send + 'static) -> Result<Self, String> {
         let (conn, screen_num) = x11rb::connect(None).map_err(|e| e.to_string())?;
         let conn = Arc::new(conn);
         let atom = |name: &str| -> Result<u32, String> { Ok(conn.intern_atom(false, name.as_bytes()).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?.atom) };

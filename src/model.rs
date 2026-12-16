@@ -20,6 +20,7 @@ pub struct Track {
     #[serde(default)]
     pub audio_quality: Option<String>,
     #[serde(default)]
+    #[allow(clippy::struct_field_names, reason = "named as in TIDAL's answers and the caches on disk")]
     pub track_number: Option<u32>,
     /// Video thumbnail UUID (videos carry `imageId` instead of an album cover).
     #[serde(default)]
@@ -54,8 +55,7 @@ impl Track {
     pub fn album_title(&self) -> String {
         self.album
             .as_ref()
-            .map(|a| a.title.clone())
-            .unwrap_or_default()
+            .map_or_default(|a| a.title.clone())
     }
 
     /// The cover UUID, taken from the album or a video thumbnail.
@@ -72,7 +72,7 @@ impl Track {
     }
 
     pub fn duration_label(&self) -> String {
-        format_duration(self.duration as f64)
+        format_duration(f64::from(self.duration))
     }
 }
 
@@ -168,7 +168,7 @@ impl Album {
 
     pub fn artist_names(&self) -> String {
         if self.artists.is_empty() {
-            return self.artist.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+            return self.artist.as_ref().map_or_default(|a| a.name.clone());
         }
         self.artists
             .iter()
@@ -292,7 +292,7 @@ pub struct StreamInfo {
     pub audio_quality: Option<String>,
     pub bit_depth: Option<u32>,
     pub sample_rate: Option<u32>,
-    /// ReplayGain of the track (dB) and its peak (1.0 = full scale), for volume normalization.
+    /// `ReplayGain` of the track (dB) and its peak (1.0 = full scale), for volume normalization.
     pub replay_gain: Option<f32>,
     pub peak: Option<f32>,
 }

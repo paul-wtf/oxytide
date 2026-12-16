@@ -564,7 +564,7 @@ fn worker(mut jobs: tokio::sync::mpsc::Receiver<Job>, done: &Sender<Done>) {
             return;
         }
     };
-    let http = match crate::http::client(Duration::from_secs(60 * 60)) {
+    let http = match crate::http::client(Duration::from_hours(1)) {
         Ok(c) => c,
         Err(e) => {
             log::error!("no HTTP client for downloads: {e}");

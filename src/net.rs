@@ -1,6 +1,7 @@
 //! Background network worker. Owns the TIDAL client and runs it on a tokio
 //! runtime, communicating with the UI thread over channels.
 
+use std::fmt::Write as _;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -243,6 +244,7 @@ pub struct Net {
 }
 
 impl Net {
+    #[allow(clippy::needless_pass_by_value, reason = "the worker is handed its sign-in")]
     pub fn spawn(country_code: String, tokens: Tokens) -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) = tmpsc::channel::<Cmd>(QUEUED_COMMANDS);
         let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
@@ -347,7 +349,7 @@ async fn worker(
             | Cmd::Search(_) => {}
             Cmd::SetLiked { track_id, liked } => {
                 if let Err(e) = client.set_liked(track_id, liked).await {
-                    send_error(&ev, e);
+                    send_error(&ev, &e);
                     // resync the liked list so the hearts show the real state
                     if let Some(id) = client.user_id {
                         if let Ok(tracks) = client.favorite_tracks(id).await {
@@ -373,7 +375,7 @@ async fn worker(
                     Ok(false) => {
                         let _ = ev.send(Ev::Info(format!("Already in “{title}”")));
                     }
-                    Err(e) => send_error(&ev, e),
+                    Err(e) => send_error(&ev, &e),
                 }
             }
             Cmd::EditPlaylist { uuid, title, description, cover, remove_cover } => {
@@ -406,16 +408,16 @@ async fn worker(
                     Ok(tracks) => {
                         send_tracks(&ev, "liked".to_string(), tracks);
                     }
-                    Err(e) => send_error(&ev, e),
+                    Err(e) => send_error(&ev, &e),
                 },
-                None => send_error(&ev, anyhow::anyhow!("not signed in")),
+                None => send_error(&ev, &anyhow::anyhow!("not signed in")),
             },
             Cmd::ImportSpotify { id, job } => {
                 import_job = job;
                 let fetched = crate::import::fetch_embed(&client.http(), "playlist", &id).await;
                 match fetched {
                     Ok(embed) if embed.tracks.is_empty() => {
-                        send_error(&ev, anyhow::anyhow!("The Spotify playlist is empty or not public"));
+                        send_error(&ev, &anyhow::anyhow!("The Spotify playlist is empty or not public"));
                     }
                     Ok(embed) => {
                         let tracks = Arc::new(embed.tracks.clone());
@@ -427,7 +429,7 @@ async fn worker(
                         });
                         requeue(Cmd::ImportStep { job, tracks, index: 0 });
                     }
-                    Err(e) => send_error(&ev, e),
+                    Err(e) => send_error(&ev, &e),
                 }
             }
             Cmd::ImportStep { job, tracks, index } => {
@@ -496,7 +498,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>) {
     match cmd {
         Cmd::LoadPlaylist { uuid } => match client.collection_tracks(&uuid).await {
             Ok(tracks) => send_tracks(&ev, uuid, tracks),
-            Err(e) => send_error(&ev, e),
+            Err(e) => send_error(&ev, &e),
         },
         Cmd::ResolveTrack { track_id, preload } => match client.stream_info(track_id).await {
             Ok(info) => {
@@ -597,13 +599,13 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>) {
             Ok(results) => {
                 let _ = ev.send(Ev::Search { query, results });
             }
-            Err(e) => send_error(&ev, e),
+            Err(e) => send_error(&ev, &e),
         },
         _ => {}
     }
 }
 
-/// Ask linkhop (https://linkhop.paul.wtf) to convert a music link.
+/// Ask linkhop (<https://linkhop.paul.wtf>) to convert a music link.
 async fn linkhop(http: &reqwest::Client, url: &str, share: bool) -> anyhow::Result<serde_json::Value> {
     let mut query = vec![("url", url)];
     if share {
@@ -675,7 +677,7 @@ async fn open_link(client: &mut TidalClient, ev: &Sender<Ev>, link: Link, show: 
     let link = if link.service == Service::SpotifyShort {
         match resolve_short(&client.http(), &link.id).await {
             Ok(l) => l,
-            Err(e) => return send_error(ev, e),
+            Err(e) => return send_error(ev, &e),
         }
     } else {
         link
@@ -707,22 +709,19 @@ async fn open_link(client: &mut TidalClient, ev: &Sender<Ev>, link: Link, show: 
             };
             link::parse(tidal_url)
         });
-        match found {
-            Some(l) => l,
-            None => {
-                // linkhop is down or doesn't know it: match it on TIDAL ourselves
-                if link.service == Service::Spotify {
-                    match spotify_fallback(client, &link).await {
-                        Ok(opened) => {
-                            let _ = ev.send(Ev::Open(opened, show));
-                            return;
-                        }
-                        Err(e) => log::warn!("spotify fallback failed: {}", crate::http::describe(&e)),
+        if let Some(l) = found { l } else {
+            // linkhop is down or doesn't know it: match it on TIDAL ourselves
+            if link.service == Service::Spotify {
+                match spotify_fallback(client, &link).await {
+                    Ok(opened) => {
+                        let _ = ev.send(Ev::Open(opened, show));
+                        return;
                     }
+                    Err(e) => log::warn!("spotify fallback failed: {}", crate::http::describe(&e)),
                 }
-                let _ = ev.send(Ev::Error("This link was not found on TIDAL".into()));
-                return;
             }
+            let _ = ev.send(Ev::Error("This link was not found on TIDAL".into()));
+            return;
         }
     };
     let opened = match (tidal.kind, tidal.id.parse::<u64>()) {
@@ -736,7 +735,7 @@ async fn open_link(client: &mut TidalClient, ev: &Sender<Ev>, link: Link, show: 
         Ok(o) => {
             let _ = ev.send(Ev::Open(o, show));
         }
-        Err(e) => send_error(ev, e),
+        Err(e) => send_error(ev, &e),
     }
 }
 
@@ -804,7 +803,7 @@ fn urlencode(text: &str) -> String {
     for b in text.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => { let _ = write!(out, "%{b:02X}"); }
         }
     }
     out
@@ -851,7 +850,7 @@ async fn load_artist(client: &mut TidalClient, ev: &Sender<Ev>, id: u64) {
 async fn login(client: &mut TidalClient, ev: &Sender<Ev>) {
     let device = match client.device_authorization().await {
         Ok(d) => d,
-        Err(e) => return send_error(ev, e),
+        Err(e) => return send_error(ev, &e),
     };
     let _ = ev.send(Ev::DeviceCode {
         user_code: device.user_code.clone(),
@@ -877,7 +876,7 @@ async fn login(client: &mut TidalClient, ev: &Sender<Ev>) {
             }
             Ok(Poll::SlowDown) => interval += 2,
             Ok(Poll::Pending) => {}
-            Err(e) => return send_error(ev, e),
+            Err(e) => return send_error(ev, &e),
         }
     }
 }
@@ -902,11 +901,11 @@ async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>) {
                     crate::cache::write("playlists", &playlists);
                     let _ = ev.send(Ev::Playlists(playlists));
                 }
-                Err(e) => send_error(ev, e),
+                Err(e) => send_error(ev, &e),
             }
             load_home(client, ev).await;
         }
-        Err(e) => send_error(ev, e),
+        Err(e) => send_error(ev, &e),
     }
 }
 
@@ -921,7 +920,7 @@ async fn finish_playlist_edit(
         Ok(()) => {
             let _ = ev.send(Ev::Info(message.to_string()));
         }
-        Err(e) => send_error(ev, e),
+        Err(e) => send_error(ev, &e),
     }
     if let Some(id) = client.user_id {
         if let Ok(list) = client.user_playlists(id).await {
@@ -981,10 +980,10 @@ pub fn cache_dir() -> Option<std::path::PathBuf> {
 
 /// Stable file name for a URL (FNV-1a, hex).
 fn cache_file(url: &str) -> Option<std::path::PathBuf> {
-    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in url.bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     cache_dir().map(|d| d.join(format!("{hash:016x}.img")))
 }
@@ -994,7 +993,7 @@ fn prune_cache() {
     let Some(dir) = cache_dir() else { return };
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
     let mut files: Vec<_> = entries
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             Some((e.path(), meta.len(), meta.modified().ok()?))
@@ -1067,12 +1066,12 @@ pub fn is_offline(error: &anyhow::Error) -> bool {
     error.chain().any(|e| e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout()))
 }
 
-fn send_error(ev: &Sender<Ev>, error: anyhow::Error) {
-    log::warn!("network error: {}", crate::http::describe(&error));
-    if is_offline(&error) {
+fn send_error(ev: &Sender<Ev>, error: &anyhow::Error) {
+    log::warn!("network error: {}", crate::http::describe(error));
+    if is_offline(error) {
         let _ = ev.send(Ev::Offline);
     }
-    if crate::tidal::is_session_expired(&error) {
+    if crate::tidal::is_session_expired(error) {
         let _ = ev.send(Ev::SessionExpired);
         return;
     }

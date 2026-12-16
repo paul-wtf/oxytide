@@ -97,7 +97,7 @@ pub struct SessionExpired;
 
 /// Is `error` (or anything it was caused by) an expired session?
 pub fn is_session_expired(error: &anyhow::Error) -> bool {
-    error.chain().any(|e| e.is::<SessionExpired>())
+    error.chain().any(<dyn std::error::Error + 'static>::is::<SessionExpired>)
 }
 
 /// The tokens, shared by every copy of the client (a refresh by one is seen by all).
@@ -155,17 +155,17 @@ impl TidalClient {
     }
 
     fn access(&self) -> String {
-        self.auth.read().map(|a| a.access.clone()).unwrap_or_default()
+        self.auth.read().map_or_default(|a| a.access.clone())
     }
 
     fn refresh_token(&self) -> String {
-        self.auth.read().map(|a| a.refresh.clone()).unwrap_or_default()
+        self.auth.read().map_or_default(|a| a.refresh.clone())
     }
 
     pub fn set_tokens(&mut self, tokens: &Tokens) {
         if let Ok(mut auth) = self.auth.write() {
-            auth.access = tokens.access_token.clone();
-            auth.refresh = tokens.refresh_token.clone();
+            auth.access.clone_from(&tokens.access_token);
+            auth.refresh.clone_from(&tokens.refresh_token);
         }
         if tokens.user_id.is_some() {
             self.user_id = tokens.user_id;
@@ -304,8 +304,8 @@ impl TidalClient {
             if auth.refresh.is_empty() {
                 return Err(anyhow!("signed out"));
             }
-            auth.access = merged.access_token.clone();
-            auth.refresh = merged.refresh_token.clone();
+            auth.access.clone_from(&merged.access_token);
+            auth.refresh.clone_from(&merged.refresh_token);
         }
         if let Some(sink) = &self.on_tokens {
             sink(merged.clone());
@@ -408,7 +408,7 @@ impl TidalClient {
         Ok(())
     }
 
-    /// The playlist's ETag, which TIDAL requires for every edit.
+    /// The playlist's `ETag`, which TIDAL requires for every edit.
     async fn playlist_etag(&mut self, uuid: &str) -> Result<String> {
         let cc = self.country_code.clone();
         let mut refreshed = false;
@@ -452,7 +452,7 @@ impl TidalClient {
         Ok(())
     }
 
-    /// One JSON:API request to TIDAL's OpenAPI (artworks and relationships).
+    /// One JSON:API request to TIDAL's `OpenAPI` (artworks and relationships).
     async fn openapi(&mut self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<Value> {
         let mut refreshed = false;
         loop {
@@ -652,7 +652,7 @@ impl TidalClient {
             .unwrap_or(&self.country_code)
             .to_string();
         self.user_id = Some(user_id);
-        self.country_code = country.clone();
+        self.country_code.clone_from(&country);
         Ok((user_id, country))
     }
 
@@ -710,7 +710,7 @@ impl TidalClient {
                 .and_then(Value::as_u64)
                 .unwrap_or(items.len() as u64);
             let fetched = items.len() as u32;
-            tracks.extend(items.into_iter().filter_map(parse_playlist_item));
+            tracks.extend(items.into_iter().filter_map(|v| parse_playlist_item(&v)));
             if fetched == 0 || tracks.len() as u64 >= total {
                 break;
             }
@@ -742,12 +742,12 @@ impl TidalClient {
         // Only playlists the user created themselves (not followed ones).
         Ok(items
             .into_iter()
-            .filter_map(parse_playlist)
+            .filter_map(|v| parse_playlist(&v))
             .filter(|p| {
                 p.creator
                     .as_ref()
                     .and_then(|c| c.id)
-                    .map_or(true, |id| id == user_id || id == 0)
+                    .is_none_or(|id| id == user_id || id == 0)
             })
             .collect())
     }
@@ -780,7 +780,7 @@ impl TidalClient {
                 .and_then(Value::as_u64)
                 .unwrap_or(items.len() as u64);
             let fetched = items.len() as u32;
-            tracks.extend(items.into_iter().filter_map(parse_playlist_item));
+            tracks.extend(items.iter().filter_map(parse_playlist_item));
             if fetched == 0 || tracks.len() as u64 >= total {
                 break;
             }
@@ -814,7 +814,7 @@ impl TidalClient {
             let fetched = items.len() as u32;
             for entry in items {
                 let entry = if wrapped { entry } else { serde_json::json!({ "item": entry }) };
-                if let Some(track) = parse_playlist_item(entry) {
+                if let Some(track) = parse_playlist_item(&entry) {
                     tracks.push(track);
                 }
             }
@@ -904,8 +904,7 @@ impl TidalClient {
         let synced = value
             .get("subtitles")
             .and_then(Value::as_str)
-            .map(parse_synced_lyrics)
-            .unwrap_or_default();
+            .map_or_default(parse_synced_lyrics);
         Ok(Lyrics { plain, synced })
     }
 
@@ -922,7 +921,7 @@ impl TidalClient {
         };
         Ok(value
             .as_array()
-            .map(|groups| {
+            .map_or_default(|groups| {
                 groups
                     .iter()
                     .filter_map(|g| {
@@ -938,8 +937,7 @@ impl TidalClient {
                         (!people.is_empty()).then_some(CreditGroup { role, people })
                     })
                     .collect()
-            })
-            .unwrap_or_default())
+            }))
     }
 
     pub async fn track(&mut self, id: u64) -> Result<Track> {
@@ -947,7 +945,7 @@ impl TidalClient {
         let value = self
             .get_value(&format!("{API_URL}/tracks/{id}"), &[("countryCode", &cc)])
             .await?;
-        parse_playlist_item(serde_json::json!({ "item": value })).ok_or_else(|| anyhow!("Could not read track"))
+        parse_playlist_item(&serde_json::json!({ "item": value })).ok_or_else(|| anyhow!("Could not read track"))
     }
 
     pub async fn album(&mut self, id: u64) -> Result<Album> {
@@ -963,7 +961,7 @@ impl TidalClient {
         let value = self
             .get_value(&format!("{API_URL}/playlists/{uuid}"), &[("countryCode", &cc)])
             .await?;
-        parse_playlist(value).ok_or_else(|| anyhow!("Could not read playlist"))
+        parse_playlist(&value).ok_or_else(|| anyhow!("Could not read playlist"))
     }
 
     /// Similar tracks chosen by TIDAL's algorithm (used for autoplay).
@@ -983,7 +981,7 @@ impl TidalClient {
         let periods: Vec<(i32, u32, String)> = timeline
             .get("timeline")
             .and_then(Value::as_array)
-            .map(|list| {
+            .map_or_default(|list| {
                 list.iter()
                     .filter_map(|p| {
                         let year = i32::try_from(p.get("year")?.as_i64()?).ok()?;
@@ -991,8 +989,7 @@ impl TidalClient {
                         Some((year, month, p.get("title").and_then(Value::as_str).unwrap_or_default().to_string()))
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let mut years: Vec<i32> = periods.iter().map(|p| p.0).collect();
         years.sort_unstable_by(|a, b| b.cmp(a));
         years.dedup();
@@ -1011,15 +1008,14 @@ impl TidalClient {
             let artists = v
                 .get("artists")
                 .and_then(Value::as_array)
-                .map(|list| {
+                .map_or_default(|list| {
                     list.iter()
                         .filter_map(|a| {
                             let artist: crate::model::Artist = serde_json::from_value(a.get("artist")?.clone()).ok()?;
                             Some((artist, a.get("nrOfStreams").and_then(Value::as_u64).unwrap_or(0)))
                         })
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             let streams = v.get("totalNrOfStreams").and_then(Value::as_u64).unwrap_or(0);
             months.push(crate::model::ActivityMonth { year: y, month, title, streams, artists });
         }
@@ -1061,7 +1057,7 @@ impl TidalClient {
                 let title = module.get("title").and_then(Value::as_str).unwrap_or("Playlists");
                 let mut list: Vec<Playlist> = module_items(module)
                     .into_iter()
-                    .filter_map(|v| parse_playlist(v.clone()))
+                    .filter_map(|v| parse_playlist(&v.clone()))
                     .collect();
                 for pl in &mut list {
                     if pl.creator.is_none() {
@@ -1121,7 +1117,7 @@ impl TidalClient {
             .collect();
         let playlists: Vec<Playlist> = section("playlists")
             .into_iter()
-            .filter_map(parse_playlist)
+            .filter_map(|v| parse_playlist(&v))
             .collect();
 
         // v2 album entries carry `artists` (plural); our Album only keeps the
@@ -1239,13 +1235,12 @@ fn parse_synced_lyrics(text: &str) -> Vec<(f64, String)> {
 fn page_modules(page: &Value) -> Vec<&Value> {
     page.get("rows")
         .and_then(Value::as_array)
-        .map(|rows| {
+        .map_or_default(|rows| {
             rows.iter()
                 .filter_map(|r| r.get("modules").and_then(Value::as_array))
                 .flatten()
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn module_items(module: &Value) -> Vec<&Value> {
@@ -1253,8 +1248,7 @@ fn module_items(module: &Value) -> Vec<&Value> {
         .get("pagedList")
         .and_then(|p| p.get("items"))
         .and_then(Value::as_array)
-        .map(|a| a.iter().collect())
-        .unwrap_or_default()
+        .map_or_default(|a| a.iter().collect())
 }
 
 /// A TIDAL-made mix, presented as a playlist with the id `mix:<id>`.
@@ -1280,7 +1274,7 @@ fn parse_mix(value: &Value) -> Option<Playlist> {
     })
 }
 
-fn parse_playlist(value: Value) -> Option<Playlist> {
+fn parse_playlist(value: &Value) -> Option<Playlist> {
     let mut playlist: Playlist = serde_json::from_value(value.clone()).ok()?;
     if playlist.square_image.is_none() {
         playlist.square_image = value
@@ -1296,9 +1290,9 @@ fn parse_playlist(value: Value) -> Option<Playlist> {
     Some(playlist)
 }
 
-fn parse_playlist_item(entry: Value) -> Option<Track> {
+fn parse_playlist_item(entry: &Value) -> Option<Track> {
     let mut inner = entry.get("item")?.clone();
-    if inner.get("duration").map(Value::is_null).unwrap_or(true) {
+    if inner.get("duration").is_none_or(Value::is_null) {
         if let Some(obj) = inner.as_object_mut() {
             obj.insert("duration".to_string(), Value::from(0u32));
         }
@@ -1332,7 +1326,7 @@ mod live_tests {
 
     /// The year of listening: `cargo test live_rewind -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "needs the network and a TIDAL sign-in"]
     fn live_rewind() {
         let cfg = crate::config::Settings::load();
         let tokens = Tokens { access_token: cfg.access_token.clone(), refresh_token: cfg.refresh_token.clone(), expires_in: 0, token_type: "Bearer".into(), user_id: cfg.user_id };
@@ -1348,7 +1342,7 @@ mod live_tests {
 
     /// Manual smoke test against the real API: `cargo test live -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "needs the network and a TIDAL sign-in"]
     fn live_home_radio_collections() {
         let cfg = crate::config::Settings::load();
         let tokens = Tokens {
@@ -1376,7 +1370,7 @@ mod live_tests {
             let ar = c.collection_tracks("artist:17275").await.unwrap();
             println!("artist {}", ar.len());
             let s = c.search("eminem").await.unwrap();
-            println!("search a={} ar={} pl={} t={} first album cover {:?} artists {}", s.albums.len(), s.artists.len(), s.playlists.len(), s.tracks.len(), s.albums.first().map(|a| (a.cover_url(160), a.artist_names())), s.artists.first().map(|a| a.picture_url(160).is_some()).unwrap_or(false));
+            println!("search a={} ar={} pl={} t={} first album cover {:?} artists {}", s.albums.len(), s.artists.len(), s.playlists.len(), s.tracks.len(), s.albums.first().map(|a| (a.cover_url(160), a.artist_names())), s.artists.first().is_some_and(|a| a.picture_url(160).is_some()));
         });
     }
 }
@@ -1388,7 +1382,7 @@ mod live {
     /// Creates a throw-away playlist, sets description and cover, reads it back
     /// and deletes it: `cargo test live_playlist_edit -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "needs the network and a TIDAL sign-in"]
     fn live_playlist_edit() {
         let cfg = crate::config::Settings::load();
         let tokens = Tokens {
@@ -1418,7 +1412,7 @@ mod live {
                 let sq = v1.get("squareImage").and_then(Value::as_str).unwrap_or("").replace('-', "/");
                 let r = c.http.get(format!("https://resources.tidal.com/images/{sq}/320x320.jpg")).send().await?;
                 println!("CDN {} {:?}", r.status(), r.headers().get("content-length"));
-                println!("with cover: square {}", sq);
+                println!("with cover: square {sq}");
                 c.remove_playlist_cover(&uuid).await?;
                 let after = c.playlist(&uuid).await?;
                 println!("after removal: square {:?} image {:?}", after.square_image, after.image);
@@ -1438,7 +1432,7 @@ mod live {
     /// `cargo test live_hires -- --ignored --nocapture`: finds a hi-res track among the favourites,
     /// fetches its DASH stream's first segments and decodes them. Prints no addresses or tokens.
     #[test]
-    #[ignore]
+    #[ignore = "needs the network and a TIDAL sign-in"]
     fn live_hires_dash() {
         let _ = env_logger::builder().is_test(true).format_timestamp_millis().try_init();
         let cfg = crate::config::Settings::load();
@@ -1457,7 +1451,7 @@ mod live {
             for track in favs.iter().take(25) {
                 let Ok(info) = c.stream_info_at(track.id, "HI_RES_LOSSLESS").await else { continue };
                 println!("{}: {:?} codec {:?} {:?} bit {:?} Hz", track.id, info.audio_quality, info.codec, info.bit_depth, info.sample_rate);
-                let crate::manifest::Source::Segments { init, media, .. } = &info.source else { continue };
+                let crate::manifest::Source::Segments { media, .. } = &info.source else { continue };
                 println!("  DASH: {} segments", media.len());
                 let (ready, pcm) = crate::audio::decode_some(info.source.clone(), info.codec.clone(), 0.0, 48_000, 200_000).unwrap();
                 let samples = pcm.len();
@@ -1486,7 +1480,7 @@ mod live {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "needs the network and a TIDAL sign-in"]
     fn live_artist_dupes() {
         let cfg = crate::config::Settings::load();
         let tokens = Tokens {
@@ -1514,7 +1508,7 @@ mod live {
                         .unwrap();
                     let items = v.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
                     println!("-- {filter}: {} items (totalNumberOfItems {:?})", items.len(), v.get("totalNumberOfItems"));
-                    let mut seen: std::collections::HashMap<String, Vec<String>> = Default::default();
+                    let mut seen: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
                     for a in &items {
                         let title = a.get("title").and_then(Value::as_str).unwrap_or("").to_lowercase();
                         seen.entry(title).or_default().push(format!(

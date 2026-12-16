@@ -143,10 +143,10 @@ fn catalog() -> &'static Catalog {
                             artist: Some(artist.clone()),
                             artists: Some(vec![artist.clone()]),
                             album: Some(album.clone()),
-                            audio_quality: Some(if track_id % 3 == 0 { "HI_RES_LOSSLESS" } else { "LOSSLESS" }.into()),
+                            audio_quality: Some(if track_id.is_multiple_of(3) { "HI_RES_LOSSLESS" } else { "LOSSLESS" }.into()),
                             track_number: Some(n as u32 + 1),
                             image_id: None,
-                            explicit: Some(track_id % 7 == 0),
+                            explicit: Some(track_id.is_multiple_of(7)),
                             url: None,
                         }
                     })
@@ -165,7 +165,7 @@ fn all_tracks() -> Vec<Track> {
 }
 
 fn hash(text: &str) -> u64 {
-    text.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// A stable pick of `count` tracks for a playlist, starting somewhere depending on its name.
@@ -185,7 +185,7 @@ fn playlist(uuid: &str, title: &str, description: &str, tracks: u32, creator: &s
         square_image: Some(cover_id('l', art)),
         number_of_tracks: Some(tracks),
         number_of_videos: None,
-        creator: Some(PlaylistCreator { id: Some(if creator == "Alex" { 1 } else { 0 }), name: Some(creator.into()) }),
+        creator: Some(PlaylistCreator { id: Some(u64::from(creator == "Alex")), name: Some(creator.into()) }),
     }
 }
 
@@ -223,14 +223,14 @@ fn home_sections() -> Vec<(String, Vec<Playlist>)> {
 fn tracks_for(uuid: &str) -> Vec<Track> {
     let cat = catalog();
     if let Some(id) = uuid.strip_prefix("album:").and_then(|v| v.parse::<u64>().ok()) {
-        return cat.albums.iter().position(|a| a.id == id).map(|i| cat.album_tracks[i].clone()).unwrap_or_default();
+        return cat.albums.iter().position(|a| a.id == id).map_or_default(|i| cat.album_tracks[i].clone());
     }
     if let Some(id) = uuid.strip_prefix("artist:").and_then(|v| v.parse::<u64>().ok()) {
         return artist_tracks(id, 10);
     }
     let count = match uuid {
         "liked" => 36,
-        _ => own_playlists().iter().chain(home_sections().iter().flat_map(|(_, l)| l.iter())).find(|p| p.uuid == uuid).map(|p| p.track_count().min(30) as usize).unwrap_or(20),
+        _ => own_playlists().iter().chain(home_sections().iter().flat_map(|(_, l)| l.iter())).find(|p| p.uuid == uuid).map_or(20, |p| p.track_count().min(30) as usize),
     };
     pick_tracks(uuid, count)
 }
@@ -453,8 +453,8 @@ fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 pub fn cover_art(url: &str, size: u32) -> RgbaImage {
     let mut h = hash(url.rsplit_once('/').map_or(url, |(base, _)| base));
     // spread the bits (splitmix64 finalizer)
-    h = (h ^ (h >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94d049bb133111eb);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^= h >> 31;
     let unit = |shift: u32| ((h >> shift) & 0xff) as f32 / 255.0;
     let hue = unit(0);
@@ -485,7 +485,7 @@ pub fn cover_art(url: &str, size: u32) -> RgbaImage {
             }
         }
         // soft vignette
-        let v = 1.0 - ((x - 0.5).powi(2) + (y - 0.5).powi(2)) * 0.5;
+        let v = 1.0 - f32::midpoint((x - 0.5).powi(2), (y - 0.5).powi(2));
         *pixel = image::Rgba([(col[0] * v * 255.0) as u8, (col[1] * v * 255.0) as u8, (col[2] * v * 255.0) as u8, 255]);
     }
     img

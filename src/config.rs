@@ -73,7 +73,7 @@ pub struct Settings {
     pub transition: TransitionMode,
     /// Crossfade length in seconds.
     pub crossfade_secs: f32,
-    /// Make songs about equally loud (TIDAL's ReplayGain values).
+    /// Make songs about equally loud (TIDAL's `ReplayGain` values).
     pub normalize: bool,
     /// The best quality to stream (less needs less data).
     pub stream_quality: StreamQuality,
@@ -149,7 +149,7 @@ impl Default for Settings {
             repeat: RepeatMode::Off,
             discord: true,
             discord_when_paused: false,
-            discord_format: Default::default(),
+            discord_format: crate::presence::DiscordFormat::default(),
             media_keys: true,
             tray: false,
             link_handler: true,
@@ -162,7 +162,7 @@ impl Default for Settings {
             fluid_backdrop: false,
             lyric_offset_ms: 0,
             lyric_depth: true,
-            cover_effect: Default::default(),
+            cover_effect: crate::cover3d::CoverEffect::default(),
             overlay: false,
             overlay_port: 7788,
             overlay_lan: false,
@@ -213,10 +213,7 @@ impl Settings {
     }
 
     fn load_from(path: &std::path::Path) -> Self {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(_) => return Settings::default(),
-        };
+        let Ok(text) = std::fs::read_to_string(path) else { return Settings::default() };
         #[cfg(unix)]
         {
             // older versions wrote the file (it holds the sign-in) readable for everyone
@@ -268,7 +265,7 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, "{\"refresh_token\": \"abc\", oops").unwrap();
         let s = Settings::load_from(&path);
-        assert!(s.refresh_token.is_empty());
+        assert_eq!(s.refresh_token, "");
         assert!(std::fs::read_to_string(dir.join("settings.json.broken")).unwrap().contains("abc"));
 
         let s = Settings { refresh_token: "xyz".into(), ..Settings::default() };

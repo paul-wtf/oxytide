@@ -1,6 +1,6 @@
 //! Animated covers: for some albums TIDAL has a short looping video (H.264 in an
 //! MP4) next to the cover picture. A background thread downloads it, decodes it
-//! frame by frame with OpenH264 and hands the newest picture over; the UI turns
+//! frame by frame with `OpenH264` and hands the newest picture over; the UI turns
 //! that into a texture.
 
 use std::io::Cursor;
@@ -41,7 +41,7 @@ impl Player {
             .name("oxytide-cover-video".into())
             .spawn(move || {
                 if let Err(e) = run(&url, &thread_shared, &ctx) {
-                    log::info!("animated cover not played: {}", crate::http::redact(&e.to_string()));
+                    log::info!("animated cover not played: {}", crate::http::redact(&e.clone()));
                 }
             })
             .ok();
@@ -121,7 +121,7 @@ impl Covers {
             None => a.tex = Some(ctx.load_texture(format!("cover-video:{}", a.track), image, egui::TextureOptions::LINEAR)),
         }
         // the backdrop moves along, a little slower than the cover
-        let due = self.backdrop_at.map_or(true, |t| t.elapsed() >= Duration::from_millis(90));
+        let due = self.backdrop_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(90));
         if backdrop && due {
             self.backdrop_at = Some(Instant::now());
             return Some(crate::ui::blur_thumb(&frame.rgba, frame.size[0], frame.size[1]));
@@ -131,7 +131,7 @@ impl Covers {
 
     /// The video's current picture for this song, once the first one has arrived.
     pub fn texture(&self, track: u64) -> Option<eframe::egui::TextureId> {
-        self.active.as_ref().filter(|a| a.track == track).and_then(|a| a.tex.as_ref()).map(|t| t.id())
+        self.active.as_ref().filter(|a| a.track == track).and_then(|a| a.tex.as_ref()).map(eframe::egui::TextureHandle::id)
     }
 
     /// Stop the running animation but keep its last picture around (a transition may still show it).
@@ -186,8 +186,7 @@ fn demux(bytes: Vec<u8>) -> Result<(Vec<Packet>, Duration), String> {
             .stsd
             .avc1
             .as_ref()
-            .map(|a| a.avcc.length_size_minus_one as usize + 1)
-            .unwrap_or(4);
+            .map_or(4, |a| a.avcc.length_size_minus_one as usize + 1);
         (
             *id,
             track.sample_count(),
@@ -229,7 +228,7 @@ fn run(url: &str, shared: &Shared, ctx: &eframe::egui::Context) -> Result<(), St
             .map_err(|e| e.to_string())?
             .get(url)
             .send()
-            .and_then(|r| r.error_for_status())
+            .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(|e| e.to_string())?;
         crate::http::body_blocking(resp, crate::http::MAX_VIDEO).map_err(|e| e.to_string())?
     };
@@ -331,7 +330,7 @@ mod tests {
                 pictures += 1;
             }
         }
-        pictures += decoder.flush_remaining().map(|v| v.len()).unwrap_or(0);
+        pictures += decoder.flush_remaining().map_or(0, |v| v.len());
         assert!(pictures >= packets.len() - 3, "{pictures} of {}", packets.len());
     }
 }

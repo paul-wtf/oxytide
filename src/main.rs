@@ -1,5 +1,23 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 //! oxytide — a simple, native TIDAL client built with egui.
+// Numbers move between pixels (f32), samples and frames (usize, u32, i16) and seconds (f64) all
+// through the app; those conversions are meant and their values are in range by construction
+// (where they are not, the code clamps or uses `try_from` first).
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_wrap,
+    reason = "pixel, sample and time arithmetic; ranges are checked where they matter"
+)]
+// The views are drawn top to bottom in one function each, and the settings mirror settings.json.
+#![allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::struct_excessive_bools,
+    reason = "a view reads best as one function; the settings file's format is fixed"
+)]
+#![allow(clippy::many_single_char_names, clippy::similar_names, reason = "colour and DSP formulas use their usual letters")]
 
 #[cfg(target_os = "linux")]
 mod activation;

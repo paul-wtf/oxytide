@@ -183,7 +183,7 @@ impl Anim {
                     self.from = self.to;
                 }
                 self.to = Some(tex);
-                self.t0 = now - (age as f64).min(self.secs as f64 * 0.9);
+                self.t0 = now - f64::from(age).min(f64::from(self.secs) * 0.9);
                 self.pending = false;
             }
         } else if tex.is_some() && self.to != tex {
@@ -280,7 +280,7 @@ impl Cover3d {
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let (from, to, progress) = self.anim.update(now, track, tex, flood_secs, age, effect);
 
-        let failed = matches!(*self.gpu.lock().unwrap_or_else(|e| e.into_inner()), GpuState::Failed);
+        let failed = matches!(*self.gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner), GpuState::Failed);
         let (Some(to), false) = (to, failed) else {
             flat(ui, rect);
             return;
@@ -357,7 +357,7 @@ impl Cover3d {
         let shake = if exploding {
             let t = now as f32;
             let amp = 2.5 * (progress / 0.14).clamp(0.0, 1.0).powi(2) * (1.0 - (progress / 0.14).floor().min(1.0))
-                + 16.0 * (-(progress - 0.14).max(0.0) * 16.0).exp() * (progress >= 0.14) as i32 as f32;
+                + 16.0 * (-(progress - 0.14).max(0.0) * 16.0).exp() * i32::from(progress >= 0.14) as f32;
             [amp * (t * 93.0).sin() * ppp, amp * (t * 77.0).cos() * ppp]
         } else {
             [0.0, 0.0]
@@ -383,7 +383,7 @@ impl Cover3d {
         ui.painter().add(egui::PaintCallback {
             rect: outer,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
-                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if matches!(*guard, GpuState::Idle) {
                     *guard = match Gpu::new(painter.gl().clone()) {
                         Ok(gpu) => GpuState::Ready(gpu),
@@ -444,7 +444,7 @@ struct Gpu {
 const HEADER_DESKTOP: &str = "#version 330 core\nprecision highp float;\n";
 const HEADER_ES: &str = "#version 300 es\nprecision highp float;\n";
 
-const VERTEX: &str = r#"
+const VERTEX: &str = r"
 uniform vec2 u_view;   // size of the area we draw into, pixels
 uniform float u_size;  // edge of the cover, pixels
 uniform vec2 u_rot;    // pitch, yaw
@@ -468,9 +468,9 @@ void main() {
     float d = u_size * 3.0;                            // distance of the camera
     gl_Position = vec4((q.xy + u_center + u_shake) / (u_view * 0.5), 0.0, (d - q.z) / d);
 }
-"#;
+";
 
-const FRAGMENT: &str = r#"
+const FRAGMENT: &str = r"
 in vec2 uv;
 out vec4 o;
 uniform sampler2D u_from;
@@ -791,7 +791,7 @@ void main() {
     col = clamp(col, 0.0, 1.0);
     o = vec4(col * alpha, alpha);
 }
-"#;
+";
 
 
 // The explosion. The plate is cut into a jittered lattice of triangles ("shards"); each one has its
@@ -801,7 +801,7 @@ void main() {
 //   0.50          the new cover takes the shards' faces, unseen in the chaos
 //   0.58 - 0.95   the shards come back in a swirl, one after the other, and snap into place
 //   0.95 - 1.00   a last glint
-const SHARD_VS: &str = r#"
+const SHARD_VS: &str = r"
 uniform vec2 u_view;
 uniform vec2 u_center;
 uniform vec2 u_shake;
@@ -913,9 +913,9 @@ void main() {
     landing = pow(smoothstep(0.7, 1.0, down), 3.0) * smoothstep(1.0, 0.95, p);
     heat = wind;
 }
-"#;
+";
 
-const SHARD_FS: &str = r#"
+const SHARD_FS: &str = r"
 in vec2 uv;
 in vec3 bary;
 flat in float which;
@@ -958,10 +958,10 @@ void main() {
     col = clamp(col, 0.0, 1.0);
     o = vec4(col * alpha, alpha);
 }
-"#;
+";
 
 // Light on top, added to the picture: the flash, two shock rings, and sparks.
-const FX_VS: &str = r#"
+const FX_VS: &str = r"
 uniform int u_pass;
 uniform vec2 u_view;
 uniform vec2 u_center;
@@ -1009,9 +1009,9 @@ void main() {
     vec3 warm = mix(vec3(1.0, 0.95, 0.75), vec3(1.0, 0.45, 0.12), clamp(age * 1.4, 0.0, 1.0));
     spark = vec4(warm * fade * 1.4, 1.0);
 }
-"#;
+";
 
-const FX_FS: &str = r#"
+const FX_FS: &str = r"
 in vec2 cover;
 in vec4 spark;
 in vec2 quad;
@@ -1040,7 +1040,7 @@ void main() {
              + vec3(1.0, 0.45, 0.12) * charge + vec3(1.0, 0.97, 0.9) * glint;
     o = vec4(col, 1.0);
 }
-"#;
+";
 
 impl Gpu {
     fn new(gl: Arc<glow::Context>) -> Result<Self, String> {
@@ -1100,10 +1100,10 @@ impl Gpu {
             f2("u_light", p.light);
             f1("u_glare", p.glare);
             i1("u_effect", p.effect);
-            i1("u_reflect", p.reflecting as i32);
+            i1("u_reflect", i32::from(p.reflecting));
             f1("u_holo", p.holo);
             f1("u_flip", p.flip);
-            i1("u_srgb", self.srgb_textures as i32);
+            i1("u_srgb", i32::from(self.srgb_textures));
             i1("u_pass", pass);
             i1("u_from", 0);
             i1("u_to", 1);
@@ -1195,6 +1195,7 @@ unsafe fn compile(gl: &glow::Context, header: &str, vertex: &str, fragment: &str
 mod tests {
     use super::*;
 
+    #[allow(clippy::unnecessary_wraps, reason = "shaped like the texture the animation is given")]
     fn tex(n: u64) -> Option<TextureId> {
         Some(TextureId::User(n))
     }
@@ -1296,7 +1297,7 @@ mod tests {
         assert_eq!(p, 0.0);
         let (_, _, p) = a.update(11.4, 2, tex(2), 1.4, 0.0, CoverEffect::Explode);
         assert!(p < 0.45, "{p}: a 1.4 s call must not rush the explosion");
-        let (_, _, p) = a.update(10.0 + EXPLODE_SECS as f64 + 0.1, 2, tex(2), 1.4, 0.0, CoverEffect::Explode);
+        let (_, _, p) = a.update(10.0 + f64::from(EXPLODE_SECS) + 0.1, 2, tex(2), 1.4, 0.0, CoverEffect::Explode);
         assert_eq!(p, 1.0);
         // a longer crossfade makes it longer still
         let mut b = Anim::default();

@@ -62,6 +62,7 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     }
 
     /// Add (or replace) an entry; returns the keys that were dropped to make room.
+    #[allow(clippy::needless_pass_by_value, reason = "a map takes its keys")]
     pub fn insert(&mut self, key: K, value: V, cost: usize) -> Vec<K> {
         if let Some(old) = self.map.insert(key.clone(), Entry { value, cost, used: Cell::new(self.frame) }) {
             self.total -= old.cost;
@@ -119,7 +120,7 @@ mod tests {
     fn drops_the_least_recently_used_but_never_what_is_on_screen() {
         let mut lru: Lru<String, u32> = Lru::new(3);
         for (i, k) in ["a", "b", "c"].into_iter().enumerate() {
-            assert!(lru.insert(k.into(), i as u32, 1).is_empty());
+            assert_eq!(lru.insert(k.into(), i as u32, 1), Vec::<String>::new());
         }
         lru.next_frame();
         lru.next_frame();
@@ -136,7 +137,7 @@ mod tests {
         for k in ["a", "c", "d"] {
             lru.get(k);
         }
-        assert!(lru.insert("e".into(), 4, 1).is_empty());
+        assert_eq!(lru.insert("e".into(), 4, 1), Vec::<String>::new());
         assert_eq!(lru.len(), 4);
         // a frame later the oldest go again
         lru.next_frame();

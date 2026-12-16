@@ -47,7 +47,7 @@ pub fn plan(transition: Transition, cur_duration: f64) -> Plan {
         TransitionMode::Off => gapless,
         TransitionMode::Crossfade => {
             let fade = transition.seconds.min((cur_duration / 3.0) as f32).max(0.0);
-            Plan { start_at: cur_duration - fade as f64, fade }
+            Plan { start_at: cur_duration - f64::from(fade), fade }
         }
     }
 }

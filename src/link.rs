@@ -33,10 +33,10 @@ impl Kind {
 pub enum Service {
     Spotify,
     Tidal,
-    /// A YouTube / YouTube Music video; `id` is the video id.
+    /// A `YouTube` / `YouTube` Music video; `id` is the video id.
     YouTube,
     /// A linkhop share page (`linkhop.paul.wtf/c/<id>`); `id` is the short id.
-    /// For YouTube and linkhop links `kind` is a placeholder until resolved.
+    /// For `YouTube` and linkhop links `kind` is a placeholder until resolved.
     Linkhop,
     /// A Spotify short link (`spotify.link/…`); `id` is the whole URL, to be
     /// resolved by following its redirect.
@@ -76,14 +76,14 @@ pub fn parse(input: &str) -> Option<Link> {
     // `tidal://track/123`, `tidal:track:123`, `tidal://browse/playlist/<uuid>`
     if let Some(rest) = input.strip_prefix("tidal:") {
         let parts: Vec<&str> = rest
-            .split(|c| matches!(c, ':' | '/' | '?' | '#'))
+            .split([':', '/', '?', '#'])
             .filter(|p| !p.is_empty() && *p != "browse" && *p != "u")
             .collect();
         return tidal(Kind::parse(parts.first()?)?, parts.get(1)?);
     }
     if let Some(rest) = input.strip_prefix("spotify:") {
         let rest = rest.trim_start_matches("//");
-        let mut parts = rest.split(|c| c == ':' || c == '/');
+        let mut parts = rest.split([':', '/']);
         let mut kind = parts.next()?;
         // `spotify:user:<name>:playlist:<id>`
         if kind == "user" {
@@ -97,7 +97,7 @@ pub fn parse(input: &str) -> Option<Link> {
         .strip_prefix("https://")
         .or_else(|| input.strip_prefix("http://"))?;
     let (host, path) = rest.split_once('/')?;
-    let query = path.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or("")).unwrap_or("");
+    let query = path.split_once('?').map_or("", |(_, q)| q.split('#').next().unwrap_or(""));
     let path = path.split(['?', '#']).next().unwrap_or("");
     let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 

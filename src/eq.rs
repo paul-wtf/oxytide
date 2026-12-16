@@ -186,12 +186,12 @@ impl EqSettings {
             .bands
             .iter()
             .filter(|b| !b.is_neutral())
-            .map(|b| Coeffs::design(b, sample_rate as f64))
+            .map(|b| Coeffs::design(b, f64::from(sample_rate)))
             .collect();
         (0..points)
             .map(|i| {
-                let f = curve_freq(i, points) as f64;
-                coeffs.iter().map(|c| c.magnitude_db(f, sample_rate as f64)).sum::<f64>() as f32
+                let f = f64::from(curve_freq(i, points));
+                coeffs.iter().map(|c| c.magnitude_db(f, f64::from(sample_rate))).sum::<f64>() as f32
             })
             .collect()
     }
@@ -202,13 +202,13 @@ impl EqSettings {
             .bands
             .iter()
             .filter(|b| !b.is_neutral())
-            .map(|b| Coeffs::design(b, sample_rate as f64))
+            .map(|b| Coeffs::design(b, f64::from(sample_rate)))
             .collect();
         let mut peak = 0.0_f64;
         for i in 0..160 {
-            let t = i as f64 / 159.0;
-            let f = MIN_FREQ as f64 * (MAX_FREQ as f64 / MIN_FREQ as f64).powf(t);
-            let db: f64 = coeffs.iter().map(|c| c.magnitude_db(f, sample_rate as f64)).sum();
+            let t = f64::from(i) / 159.0;
+            let f = f64::from(MIN_FREQ) * (f64::from(MAX_FREQ) / f64::from(MIN_FREQ)).powf(t);
+            let db: f64 = coeffs.iter().map(|c| c.magnitude_db(f, f64::from(sample_rate))).sum();
             peak = peak.max(db);
         }
         peak as f32
@@ -240,9 +240,9 @@ pub fn curve_freq(i: usize, points: usize) -> f32 {
 impl Band {
     /// This band's own response (for highlighting the selected band).
     pub fn curve(&self, sample_rate: f32, points: usize) -> Vec<f32> {
-        let c = Coeffs::design(self, sample_rate as f64);
+        let c = Coeffs::design(self, f64::from(sample_rate));
         (0..points)
-            .map(|i| c.magnitude_db(curve_freq(i, points) as f64, sample_rate as f64) as f32)
+            .map(|i| c.magnitude_db(f64::from(curve_freq(i, points)), f64::from(sample_rate)) as f32)
             .collect()
     }
 }
@@ -298,9 +298,9 @@ impl Coeffs {
         if band.is_neutral() {
             return Self::IDENTITY;
         }
-        let f = (band.freq as f64).clamp(10.0, sample_rate * 0.45);
-        let q = (band.q as f64).clamp(MIN_Q as f64, MAX_Q as f64);
-        let a = 10f64.powf(band.gain_db as f64 / 40.0);
+        let f = f64::from(band.freq).clamp(10.0, sample_rate * 0.45);
+        let q = f64::from(band.q).clamp(f64::from(MIN_Q), f64::from(MAX_Q));
+        let a = 10f64.powf(f64::from(band.gain_db) / 40.0);
         let w0 = 2.0 * PI * f / sample_rate;
         let (sin, cos) = w0.sin_cos();
         let alpha = sin / (2.0 * q);
@@ -337,9 +337,9 @@ impl Coeffs {
                 )
             }
             FilterKind::LowCut => (
-                (1.0 + cos) / 2.0,
+                f64::midpoint(1.0, cos),
                 -(1.0 + cos),
-                (1.0 + cos) / 2.0,
+                f64::midpoint(1.0, cos),
                 1.0 + alpha,
                 -2.0 * cos,
                 1.0 - alpha,
@@ -513,7 +513,7 @@ impl EqShared {
 
     /// Spectrum in dBFS per log-spaced bin (about -100 … 0).
     pub fn spectrum(&self) -> [f32; SPEC_BINS] {
-        self.spectrum.lock().map(|s| *s).unwrap_or([-100.0; SPEC_BINS])
+        self.spectrum.lock().map_or([-100.0; SPEC_BINS], |s| *s)
     }
 
     pub fn clear_meters(&self) {
@@ -725,7 +725,7 @@ pub struct EqChain {
 impl EqChain {
     pub fn new(shared: Arc<EqShared>, sample_rate: u32) -> Self {
         shared.set_sample_rate(sample_rate);
-        let target = shared.target.lock().map(|t| *t).unwrap_or(Target { enabled: false, coeffs: [Coeffs::IDENTITY; NUM_BANDS], preamp: 1.0 });
+        let target = shared.target.lock().map_or(Target { enabled: false, coeffs: [Coeffs::IDENTITY; NUM_BANDS], preamp: 1.0 }, |t| *t);
         let rate = sample_rate as f32;
         Self {
             version: shared.version.load(Ordering::Acquire),
@@ -843,8 +843,7 @@ mod tests {
 
     #[test]
     fn auto_headroom_covers_the_peak() {
-        let mut eq = EqSettings::default();
-        eq.enabled = true;
+        let mut eq = EqSettings { enabled: true, ..EqSettings::default() };
         eq.apply_gains(&[6.0, 6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!(eq.peak_boost_db(48_000.0) >= 6.0);
         assert!(eq.auto_gain_db(48_000.0) <= -6.0);

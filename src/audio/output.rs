@@ -109,17 +109,13 @@ struct Mixer {
 
 impl Mixer {
     fn retire(&mut self, slot: Slot) {
-        match self.events.push(MixEv::Done(slot)) {
-            Ok(()) => {}
-            Err(rtrb::PushError::Full(MixEv::Done(slot))) => {
-                if let Some(free) = self.spare.iter_mut().find(|s| s.is_none()) {
-                    *free = Some(slot);
-                } else {
-                    // nowhere to put it: keeping it is better than freeing memory here
-                    std::mem::forget(slot);
-                }
+        if let Err(rtrb::PushError::Full(MixEv::Done(slot))) = self.events.push(MixEv::Done(slot)) {
+            if let Some(free) = self.spare.iter_mut().find(|s| s.is_none()) {
+                *free = Some(slot);
+            } else {
+                // nowhere to put it: keeping it is better than freeing memory here
+                std::mem::forget(slot);
             }
-            Err(rtrb::PushError::Full(_)) => {}
         }
     }
 
@@ -206,6 +202,7 @@ impl Mixer {
     }
 
     /// One output frame.
+    #[allow(clippy::float_cmp, reason = "the ramp is clamped to its target, so it reaches it exactly")]
     fn frame(&mut self) -> [f32; 2] {
         let mut mix = [0.0f32; 2];
         let target = if self.paused || !self.gate.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
