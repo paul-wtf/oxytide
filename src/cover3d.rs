@@ -330,13 +330,16 @@ impl Cover3d {
         // light spilling onto the floor under the cover, in the colour of the theme
         if self.reflection {
             let lit = (0.55 + 0.45 * self.hover) * blown * flip.cos().abs();
-            if lit > 0.02 {
+            // flatter where the panel ends close below the cover, so it is not cut off there
+            let middle = rect.bottom() + rect.height() * 0.07;
+            let reach = (rect.height() * 0.22).min((ui.clip_rect().bottom() - middle) * 0.95);
+            if lit > 0.02 && reach > 1.0 {
                 let a = crate::ui::accent();
                 let glow = egui::Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), (78.0 * lit) as u8);
                 crate::ui::soft_ellipse(
                     &ui.painter().with_clip_rect(ui.clip_rect()),
-                    egui::pos2(rect.center().x, rect.bottom() + rect.height() * 0.07),
-                    egui::vec2(rect.width() * 0.62, rect.height() * 0.22),
+                    egui::pos2(rect.center().x, middle),
+                    egui::vec2(rect.width() * 0.62, reach),
                     glow,
                 );
             }
@@ -352,6 +355,14 @@ impl Cover3d {
         )
         .intersect(ui.clip_rect());
         let ppp = ctx.pixels_per_point();
+        // the floor fades out by itself within 0.45 of the cover below its gap; where the panel
+        // ends sooner, it fades out before that edge instead of being cut off by it
+        let floor_top = rect.bottom() + rect.width() * 0.04;
+        let cut_ramp = if self.reflection && outer.bottom() < floor_top + rect.width() * 0.5 {
+            (outer.bottom() - floor_top).max(1.0) * 0.8 * ppp
+        } else {
+            0.0
+        };
         let offset = rect.center() - outer.center();
         // the whole picture jolts: a tremble while the charge builds, a kick at the blast
         let shake = if exploding {
@@ -375,8 +386,12 @@ impl Cover3d {
             flip,
             center: [offset.x * ppp, -offset.y * ppp],
             shake,
-            reflect: self.reflection && !exploding,
+            reflect: self.reflection,
             reflecting: false,
+            baking: false,
+            raw: false,
+            floor_px: 0.0,
+            cut_ramp,
             holo: if self.holo { 1.0 } else { 0.0 },
         };
         let state = self.gpu.clone();
@@ -393,7 +408,7 @@ impl Cover3d {
                         }
                     };
                 }
-                if let GpuState::Ready(gpu) = &*guard {
+                if let GpuState::Ready(gpu) = &mut *guard {
                     let (Some(a), Some(b)) = (painter.texture(from), painter.texture(to)) else { return };
                     let v = info.viewport_in_pixels();
                     gpu.render(&params, a, b, [v.left_px, v.from_bottom_px, v.width_px, v.height_px]);
@@ -427,6 +442,14 @@ struct Params {
     reflect: bool,
     /// This pass draws the reflection.
     reflecting: bool,
+    /// This pass draws the transition flat into a texture (see [`Gpu::bake`]).
+    baking: bool,
+    /// The textures hold what is shown already (the baked transition), not egui's sRGB.
+    raw: bool,
+    /// Where the area we draw into ends at the bottom, window pixels from the bottom.
+    floor_px: f32,
+    /// Over how many pixels the reflection fades out above `floor_px` (0: it is not cut off).
+    cut_ramp: f32,
     /// Foil sheen strength.
     holo: f32,
 }
@@ -439,6 +462,10 @@ struct Gpu {
     vao: glow::VertexArray,
     /// egui keeps its textures in sRGB: sampling gives linear values.
     srgb_textures: bool,
+    /// The running transition as one picture: framebuffer, its texture, and the texture's edge in pixels.
+    baked: Option<(glow::Framebuffer, glow::Texture, i32)>,
+    /// This GL cannot draw into a texture: the reflection cross-fades during a transition.
+    bake_failed: bool,
 }
 
 const HEADER_DESKTOP: &str = "#version 330 core\nprecision highp float;\n";
@@ -453,9 +480,16 @@ uniform float u_flip;
 uniform vec2 u_center;
 uniform vec2 u_shake;
 uniform int u_reflect;
+uniform int u_bake;
 out vec2 uv;
 void main() {
     vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+    if (u_bake == 1) {
+        // flat and square, into the texture that the plate and its reflection then both show
+        uv = c;
+        gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);
+        return;
+    }
     uv = vec2(c.x, 1.0 - c.y);
     vec3 q = vec3((c - 0.5) * u_size * u_zoom, 0.0);
     // the reflection: the plate mirrored at its bottom edge, with a small gap
@@ -485,6 +519,10 @@ uniform int u_srgb;
 uniform int u_effect;
 uniform int u_reflect;
 uniform float u_holo;
+uniform int u_bake;
+// where the floor is cut off (window pixels from the bottom) and over how many pixels it fades
+// out before that edge; no fading when the second is 0
+uniform vec2 u_floor;
 
 const float PI = 3.14159265;
 
@@ -712,7 +750,34 @@ vec3 ink(vec2 p, float t) {
     return mix(col, pigment, behind * inside);
 }
 
+// the picture of the running transition at a point of the cover
+vec3 effect_at(vec2 uv, float t) {
+    if (t >= 1.0) return to_at(uv);
+    if (u_effect == 0) return liquid(uv, t);
+    if (u_effect == 1) return ripple(uv, t);
+    if (u_effect == 2) return dissolve(uv, t);
+    if (u_effect == 3) return blinds(uv, t);
+    if (u_effect == 4) return flip(uv, t);
+    if (u_effect == 5) return push(uv, t);
+    if (u_effect == 6) return pixelate(uv, t);
+    if (u_effect == 7) return glitch(uv, t);
+    if (u_effect == 8) return iris(uv, t);
+    if (u_effect == 10) return wave(uv, t);
+    return ink(uv, t);
+}
+
+// how much of the floor is left where the panel ends before it has faded by itself
+float floor_cut() {
+    return u_floor.y > 0.0 ? smoothstep(u_floor.x, u_floor.x + u_floor.y, gl_FragCoord.y) : 1.0;
+}
+
 void main() {
+    float t = clamp(u_progress, 0.0, 1.0);
+    if (u_bake == 1) {
+        // the whole square, corners too: the blur of the reflection reaches into them
+        o = vec4(effect_at(uv, t), 1.0);
+        return;
+    }
     // rounded corners
     vec2 q = abs(uv - 0.5) - (0.5 - 0.06);
     float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.06;
@@ -720,7 +785,6 @@ void main() {
     float alpha = clamp(0.5 - sdf / aa, 0.0, 1.0);
     if (alpha <= 0.0) { o = vec4(0.0); return; }
 
-    float t = clamp(u_progress, 0.0, 1.0);
     if (u_reflect == 1) {
         // the floor: the picture a little out of focus (more so the further it is from the plate),
         // wobbling like water, and fading into a soft tint of the cover's own colour
@@ -746,6 +810,7 @@ void main() {
         float fade = pow(smoothstep(0.55, 1.0, uv.y), 1.25) * 0.62;
         fade *= 0.9 + 0.1 * sin(uv.y * 60.0 - u_time * 2.0);
         fade *= smoothstep(0.0, 0.10, uv.x) * smoothstep(1.0, 0.90, uv.x);
+        fade *= floor_cut();
         // a slow light streak sliding across the floor
         float streak = smoothstep(0.16, 0.0, abs(fract(uv.x * 0.8 + far * 0.5 - u_time * 0.07) - 0.5) - 0.05);
         float lit = streak * 0.30;
@@ -754,20 +819,7 @@ void main() {
         o = vec4(clamp(rc, 0.0, 1.0) * alpha * fade, alpha * fade);
         return;
     }
-    vec3 col;
-    if (t >= 1.0) {
-        col = to_at(uv);
-    } else if (u_effect == 0) { col = liquid(uv, t); }
-    else if (u_effect == 1) { col = ripple(uv, t); }
-    else if (u_effect == 2) { col = dissolve(uv, t); }
-    else if (u_effect == 3) { col = blinds(uv, t); }
-    else if (u_effect == 4) { col = flip(uv, t); }
-    else if (u_effect == 5) { col = push(uv, t); }
-    else if (u_effect == 6) { col = pixelate(uv, t); }
-    else if (u_effect == 7) { col = glitch(uv, t); }
-    else if (u_effect == 8) { col = iris(uv, t); }
-    else if (u_effect == 10) { col = wave(uv, t); }
-    else { col = ink(uv, t); }
+    vec3 col = effect_at(uv, t);
 
 
     // light that follows the mouse, and a faint edge falloff for depth
@@ -814,8 +866,11 @@ uniform float u_zoom;
 uniform float u_p;
 uniform vec2 u_origin;
 uniform float u_time;
+uniform int u_reflect;
 out vec2 uv;
 out vec3 bary;
+// in the reflection: how far below the floor, in cover edges
+out float far;
 flat out float which;
 out float alpha_s;
 out float shade;
@@ -898,6 +953,13 @@ void main() {
     float tick = floor(u_time * 45.0);
     world.xy += (vec2(h11(id + tick), h11(id + 7.0 + tick)) - 0.5) * 0.010 * wind;
 
+    // the reflection: mirrored at the floor, as the whole plate is (below its lower edge, with a gap)
+    far = 0.0;
+    if (u_reflect == 1) {
+        world.y = -world.y - 1.04;
+        far = -0.54 - world.y;
+    }
+
     // the same lean and perspective as the whole plate
     vec3 q = vec3(world.xy * u_size * u_zoom, world.z * u_size);
     float cy = cos(u_rot.y), sy = sin(u_rot.y), cx = cos(u_rot.x), sx = sin(u_rot.x);
@@ -927,6 +989,7 @@ in float shade;
 in float hot;
 in float landing;
 in float heat;
+in float far;
 out vec4 o;
 uniform sampler2D u_from;
 uniform sampler2D u_to;
@@ -934,6 +997,9 @@ uniform float u_size;
 uniform int u_srgb;
 uniform float u_glare;
 uniform vec2 u_light;
+uniform int u_reflect;
+uniform float u_time;
+uniform vec2 u_floor;
 
 vec3 gamma(vec3 c) {
     bvec3 low = lessThan(c, vec3(0.0031308));
@@ -950,8 +1016,40 @@ void main() {
     float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.06;
     float alpha = clamp(0.5 - sdf * u_size / 1.2, 0.0, 1.0) * alpha_s;
     if (alpha <= 0.0) { o = vec4(0.0); return; }
-    vec3 col = (which > 0.5 ? sample_tex(u_to, uv) : sample_tex(u_from, uv));
     float edge = 1.0 - smoothstep(0.0, 0.07, min(bary.x, min(bary.y, bary.z)));
+    if (u_reflect == 1) {
+        // the floor shows a shard as it shows the whole plate: out of focus, wobbling like water,
+        // fading away; a shard that fell below the floor has nothing to mirror
+        if (far < 0.0) { o = vec4(0.0); return; }
+        float near = 1.0 - far;
+        vec2 p = uv;
+        p.x += sin(near * 34.0 - u_time * 1.7) * 0.0045 * (0.3 + far * 3.0)
+             + sin(near * 71.0 + u_time * 2.3) * 0.0020 * far * 3.0;
+        float blur = 0.003 + far * 0.050;
+        vec3 acc = vec3(0.0);
+        float wsum = 0.0;
+        for (int i = -2; i <= 2; i++) {
+            for (int j = -2; j <= 2; j++) {
+                vec2 sp = p + vec2(float(i), float(j)) * 0.5 * blur;
+                float wt = exp(-float(i * i + j * j) * 0.25);
+                acc += (which > 0.5 ? sample_tex(u_to, sp) : sample_tex(u_from, sp)) * wt;
+                wsum += wt;
+            }
+        }
+        vec3 rc = acc / wsum * shade;
+        rc += vec3(1.0, 0.45, 0.12) * heat * (0.15 + 2.2 * edge) + vec3(1.0, 0.62, 0.25) * hot * (0.30 + 1.6 * edge)
+            + vec3(1.0, 0.95, 0.85) * landing * (0.35 + 1.2 * edge);
+        float fade = pow(1.0 - smoothstep(0.0, 0.45, far), 1.25) * 0.62;
+        fade *= 0.9 + 0.1 * sin(near * 60.0 - u_time * 2.0);
+        fade *= smoothstep(0.0, 0.10, uv.x) * (1.0 - smoothstep(0.90, 1.0, uv.x));
+        fade *= u_floor.y > 0.0 ? smoothstep(u_floor.x, u_floor.x + u_floor.y, gl_FragCoord.y) : 1.0;
+        float streak = 1.0 - smoothstep(0.0, 0.16, abs(fract(uv.x * 0.8 + far * 0.5 - u_time * 0.07) - 0.5) - 0.05);
+        rc = mix(rc, vec3(dot(rc, vec3(0.3, 0.6, 0.1))), 0.25) * 0.95 + vec3(0.02, 0.025, 0.04) * near;
+        rc += vec3(streak * 0.30) * near;
+        o = vec4(clamp(rc, 0.0, 1.0) * alpha * fade, alpha * fade);
+        return;
+    }
+    vec3 col = (which > 0.5 ? sample_tex(u_to, uv) : sample_tex(u_from, uv));
     col *= shade;
     // glowing cracks while the charge builds, white-hot edges at the blast, a flash as pieces land
     col += vec3(1.0, 0.45, 0.12) * heat * (0.15 + 2.2 * edge);
@@ -972,6 +1070,7 @@ uniform vec2 u_shake;
 uniform float u_size;
 uniform float u_p;
 uniform vec2 u_origin;
+uniform int u_reflect;
 out vec2 cover;
 out vec4 spark;
 out vec2 quad;
@@ -1004,13 +1103,22 @@ void main() {
     float ease = 1.0 - pow(1.0 - age, 2.2);
     vec2 origin_px = vec2(u_origin.x - 0.5, -(u_origin.y - 0.5)) * 0.35 * u_size + u_center;
     vec2 pos = origin_px + vec2(cos(a), sin(a)) * speed * ease - vec2(0.0, 0.55 * u_size * age * age);
+    float dim = 1.0;
+    if (u_reflect == 1) {
+        // in the floor: mirrored at it and fading with the distance below it (one that fell below
+        // the floor has no reflection)
+        float floor_y = u_center.y - 0.54 * u_size;
+        if (pos.y < floor_y) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+        pos.y = 2.0 * floor_y - pos.y;
+        dim = (1.0 - smoothstep(0.0, 0.45, (floor_y - pos.y) / u_size)) * 0.62;
+    }
     float size = (2.0 + 5.0 * h5) * (1.0 - age * 0.8);
     pos += corner * size;
     gl_Position = vec4((pos + u_shake) / (u_view * 0.5), 0.0, 1.0);
     quad = corner;
     float fade = (1.0 - age) * (1.0 - age);
     vec3 warm = mix(vec3(1.0, 0.95, 0.75), vec3(1.0, 0.45, 0.12), clamp(age * 1.4, 0.0, 1.0));
-    spark = vec4(warm * fade * 1.4, 1.0);
+    spark = vec4(warm * fade * 1.4 * dim, 1.0);
 }
 ";
 
@@ -1066,7 +1174,7 @@ impl Gpu {
             let shard = compile(&gl, header, SHARD_VS, SHARD_FS)?;
             let fx = compile(&gl, header, FX_VS, FX_FS)?;
             let vao = gl.create_vertex_array()?;
-            Ok(Self { gl, program, shard, fx, vao, srgb_textures })
+            Ok(Self { gl, program, shard, fx, vao, srgb_textures, baked: None, bake_failed: false })
         }
     }
 
@@ -1104,20 +1212,26 @@ impl Gpu {
             f1("u_glare", p.glare);
             i1("u_effect", p.effect);
             i1("u_reflect", i32::from(p.reflecting));
+            i1("u_bake", i32::from(p.baking));
+            f2("u_floor", [p.floor_px, p.cut_ramp]);
             f1("u_holo", p.holo);
             f1("u_flip", p.flip);
-            i1("u_srgb", i32::from(self.srgb_textures));
+            i1("u_srgb", i32::from(self.srgb_textures && !p.raw));
             i1("u_pass", pass);
             i1("u_from", 0);
             i1("u_to", 1);
         }
     }
 
-    fn render(&self, p: &Params, from: glow::Texture, to: glow::Texture, viewport: [i32; 4]) {
+    fn render(&mut self, p: &Params, from: glow::Texture, to: glow::Texture, viewport: [i32; 4]) {
         let [vx, vy, vw, vh] = viewport;
         if vw < 2 || vh < 2 {
             return;
         }
+        let p = &Params { floor_px: vy as f32, ..*p };
+        // during a transition with a reflection: the transition once, as a picture that the plate and
+        // the reflection then both show (so the floor mirrors the effect, not a cross-fade)
+        let baked = if p.reflect && p.progress < 1.0 && p.effect != EXPLODE { self.bake(p, from, to) } else { None };
         let gl = &self.gl;
         let view = [vw as f32, vh as f32];
         unsafe {
@@ -1126,13 +1240,22 @@ impl Gpu {
             gl.disable(glow::CULL_FACE);
             gl.enable(glow::BLEND);
             gl.blend_func_separate(glow::ONE, glow::ONE_MINUS_SRC_ALPHA, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            let (from, to, p) = match baked {
+                Some(tex) => (tex, tex, &Params { progress: 1.0, raw: true, ..*p }),
+                None => (from, to, p),
+            };
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(from));
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(to));
             gl.bind_vertex_array(Some(self.vao));
+            let mirrored = Params { reflecting: true, ..*p };
             if p.effect == EXPLODE && p.progress < 1.0 {
-                // the shards, then light on top (added to what is there)
+                // the shards (their reflection first), then light on top (added to what is there)
+                if p.reflect {
+                    self.uniforms(self.shard, &mirrored, view, 0);
+                    gl.draw_arrays(glow::TRIANGLES, 0, SHARD_VERTICES);
+                }
                 self.uniforms(self.shard, p, view, 0);
                 gl.draw_arrays(glow::TRIANGLES, 0, SHARD_VERTICES);
                 gl.blend_func(glow::ONE, glow::ONE);
@@ -1140,9 +1263,12 @@ impl Gpu {
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 self.uniforms(self.fx, p, view, 1);
                 gl.draw_arrays(glow::TRIANGLES, 0, SPARKS * 6);
+                if p.reflect {
+                    self.uniforms(self.fx, &mirrored, view, 1);
+                    gl.draw_arrays(glow::TRIANGLES, 0, SPARKS * 6);
+                }
             } else {
                 if p.reflect {
-                    let mirrored = Params { reflecting: true, ..*p };
                     self.uniforms(self.program, &mirrored, view, 0);
                     gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                 }
@@ -1156,6 +1282,101 @@ impl Gpu {
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.use_program(None);
         }
+    }
+}
+
+impl Gpu {
+    /// Draw the running transition, flat and square, into a texture of its own (made, or made
+    /// again, at the size the cover has on screen). `None` where this GL cannot draw into a
+    /// texture. Leaves the framebuffer, scissor and blending as it found them; the viewport and
+    /// the bound textures are the caller's to set again.
+    fn bake(&mut self, p: &Params, from: glow::Texture, to: glow::Texture) -> Option<glow::Texture> {
+        if self.bake_failed {
+            return None;
+        }
+        let size = ((p.size_px * p.zoom).round() as i32).clamp(64, 2048);
+        let gl = self.gl.clone();
+        unsafe {
+            let outside = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+            if let Some((fb, tex, edge)) = self.baked {
+                if edge != size {
+                    gl.delete_framebuffer(fb);
+                    gl.delete_texture(tex);
+                    self.baked = None;
+                }
+            }
+            if self.baked.is_none() {
+                match make_target(&gl, size) {
+                    Ok((fb, tex)) => self.baked = Some((fb, tex, size)),
+                    Err(e) => {
+                        log::warn!("cover transition in the reflection unavailable: {e}");
+                        self.bake_failed = true;
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, outside);
+                        return None;
+                    }
+                }
+            }
+            let (fb, tex, _) = self.baked?;
+            let scissor = gl.is_enabled(glow::SCISSOR_TEST);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
+            gl.viewport(0, 0, size, size);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(from));
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(to));
+            gl.bind_vertex_array(Some(self.vao));
+            self.uniforms(self.program, &Params { baking: true, ..*p }, [size as f32; 2], 0);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, outside);
+            gl.enable(glow::BLEND);
+            if scissor {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+            Some(tex)
+        }
+    }
+}
+
+/// A square texture of `size` pixels and a framebuffer that draws into it. Leaves the new
+/// framebuffer bound.
+unsafe fn make_target(gl: &glow::Context, size: i32) -> Result<(glow::Framebuffer, glow::Texture), String> {
+    unsafe {
+        let tex = gl.create_texture()?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            size,
+            size,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        let fb = match gl.create_framebuffer() {
+            Ok(fb) => fb,
+            Err(e) => {
+                gl.delete_texture(tex);
+                return Err(e);
+            }
+        };
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
+        gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(fb);
+            gl.delete_texture(tex);
+            return Err(format!("framebuffer incomplete ({status:#x})"));
+        }
+        Ok((fb, tex))
     }
 }
 
