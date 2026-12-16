@@ -54,6 +54,7 @@ mod nav;
 mod mpris;
 mod net;
 mod presence;
+mod scrobble;
 mod overlay;
 mod system;
 mod theme_file;

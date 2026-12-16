@@ -40,6 +40,7 @@ const PAGES: [(&str, &[Page]); 3] = [
         "Sharing",
         &[
             (SettingsTab::Discord, icons::DISCORD_LOGO, "Discord"),
+            (SettingsTab::Scrobbling, icons::VINYL_RECORD, "Scrobbling"),
             (SettingsTab::Overlay, icons::BROADCAST, "Overlay & API"),
         ],
     ),
@@ -138,6 +139,7 @@ impl App {
             SettingsTab::System => self.system_page(ui),
             SettingsTab::Shortcuts => shortcuts_page(ui),
             SettingsTab::Account => self.account_page(ui),
+            SettingsTab::Scrobbling => self.scrobbling_page(ui),
         }
     }
 
@@ -481,6 +483,87 @@ impl App {
     }
 
     // ------------------------------------------------------------------- discord
+
+    fn scrobbling_page(&mut self, ui: &mut Ui) {
+        use crate::scrobble::{ScrobbleCmd, Service};
+        page_header(ui, "Scrobbling", "Keep a record of what you listen to on Last.fm or ListenBrainz. Nothing is sent until you connect an account, and Oxytide keeps no history of its own.");
+        let failed = |service: Service, note_of: &Option<(Service, String)>| note_of.as_ref().filter(|(s, _)| *s == service).map(|(_, why)| why.clone());
+        let mut accounts_changed = false;
+
+        section(ui, "Last.fm", |ui| {
+            if !crate::scrobble::lastfm_available() {
+                row(ui, "Not available", "This build of Oxytide has no Last.fm key.", |_| {});
+            } else if !self.cfg.lastfm_session.is_empty() {
+                let title = format!("Connected as {}", self.cfg.lastfm_user);
+                if row(ui, &title, "The songs you listen to appear on your Last.fm profile.", |ui| action_button(ui, icons::LINK_BREAK, "Disconnect", false)).clicked() {
+                    self.cfg.lastfm_user.clear();
+                    self.cfg.lastfm_session.clear();
+                    accounts_changed = true;
+                }
+            } else if let Some(page) = self.lastfm_page.clone() {
+                let (again, cancel) = row(ui, "Waiting for Last.fm …", "Allow Oxytide on the page that opened in your browser.", |ui| {
+                    let cancel = action_button(ui, icons::X, "Cancel", false).clicked();
+                    // empty until Last.fm has answered
+                    let again = !page.is_empty() && action_button(ui, icons::ARROW_SQUARE_OUT, "Open again", false).clicked();
+                    (again, cancel)
+                });
+                if again {
+                    open_url(&page);
+                }
+                if cancel {
+                    self.lastfm_page = None;
+                    self.scrobbler.send(ScrobbleCmd::CancelLastfm);
+                }
+            } else if row(ui, "Connect Last.fm", "Opens Last.fm in your browser, where you allow Oxytide to scrobble.", |ui| action_button(ui, icons::LINK, "Connect", true)).clicked() {
+                self.scrobble_note = None;
+                // shown as waiting at once; the page opens when Last.fm has answered
+                self.lastfm_page = Some(String::new());
+                self.scrobbler.send(ScrobbleCmd::LinkLastfm);
+            }
+            if let Some(why) = failed(Service::Lastfm, &self.scrobble_note) {
+                note(ui, &format!("Could not connect: {why}"));
+            }
+        });
+
+        section(ui, "ListenBrainz", |ui| {
+            if self.cfg.listenbrainz_token.is_empty() {
+                row_below(ui, "User token", "Find it on listenbrainz.org: Settings, then User token.", |ui| {
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 140.0).clamp(160.0, 420.0);
+                        let field = ui::glass_secret(ui, egui::Id::new("listenbrainz_token"), &mut self.listenbrainz_input, "Paste your token", width);
+                        let ready = !self.listenbrainz_input.trim().is_empty() && !self.listenbrainz_checking;
+                        let label = if self.listenbrainz_checking { "Checking …" } else { "Connect" };
+                        let clicked = ui.add_enabled_ui(ready, |ui| action_button(ui, icons::LINK, label, true)).inner.clicked();
+                        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ready && (clicked || entered) {
+                            self.scrobble_note = None;
+                            self.listenbrainz_checking = true;
+                            self.scrobbler.send(ScrobbleCmd::LinkListenBrainz(self.listenbrainz_input.trim().to_string()));
+                        }
+                    });
+                });
+            } else {
+                let title = format!("Connected as {}", self.cfg.listenbrainz_user);
+                if row(ui, &title, "The songs you listen to appear on your ListenBrainz profile.", |ui| action_button(ui, icons::LINK_BREAK, "Disconnect", false)).clicked() {
+                    self.cfg.listenbrainz_user.clear();
+                    self.cfg.listenbrainz_token.clear();
+                    accounts_changed = true;
+                }
+            }
+            if let Some(why) = failed(Service::ListenBrainz, &self.scrobble_note) {
+                note(ui, &format!("Could not connect: {why}"));
+            }
+        });
+
+        section(ui, "When a song counts", |ui| {
+            note(ui, "Once half of it or four minutes have played, whichever comes first. Skipped parts do not count, and songs shorter than 30 seconds never do. Listens that could not be sent are tried again while Oxytide runs.");
+        });
+
+        if accounts_changed {
+            self.scrobbler.send(ScrobbleCmd::Accounts(self.cfg.scrobble_accounts()));
+            self.touch();
+        }
+    }
 
     fn discord_page(&mut self, ui: &mut Ui) {
         page_header(ui, "Discord", "Show what you are listening to in your Discord status, with cover art, the artist's picture, progress and a button to open it on TIDAL.");

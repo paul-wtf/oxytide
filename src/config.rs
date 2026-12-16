@@ -53,6 +53,12 @@ pub struct Settings {
     pub lyric_depth: bool,
     /// How large the whole interface is drawn (1.0 = 100 %).
     pub ui_scale: f32,
+    /// Scrobbling to Last.fm: the account name and its session key (a secret; empty: off).
+    pub lastfm_user: String,
+    pub lastfm_session: String,
+    /// Scrobbling to `ListenBrainz`: the account name and its user token (a secret; empty: off).
+    pub listenbrainz_user: String,
+    pub listenbrainz_token: String,
     /// How the next cover takes over in the full-screen player.
     pub cover_effect: crate::cover3d::CoverEffect,
     /// Serve the now-playing overlay page on localhost, and the port for it.
@@ -167,6 +173,10 @@ impl Default for Settings {
             lyric_offset_ms: 0,
             lyric_depth: true,
             ui_scale: 1.0,
+            lastfm_user: String::new(),
+            lastfm_session: String::new(),
+            listenbrainz_user: String::new(),
+            listenbrainz_token: String::new(),
             cover_effect: crate::cover3d::CoverEffect::default(),
             overlay: false,
             overlay_port: 7788,
@@ -201,6 +211,11 @@ impl Default for Settings {
 impl Settings {
     pub fn transition(&self) -> Transition {
         Transition { mode: self.transition, seconds: self.crossfade_secs }
+    }
+
+    /// The scrobbling accounts that are connected.
+    pub fn scrobble_accounts(&self) -> crate::scrobble::Accounts {
+        crate::scrobble::Accounts { lastfm_session: self.lastfm_session.clone(), listenbrainz_token: self.listenbrainz_token.clone() }
     }
 
     pub fn is_logged_in(&self) -> bool {

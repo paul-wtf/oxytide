@@ -893,6 +893,16 @@ pub fn glass_colors(hovered: bool, active: bool) -> (Color32, Color32) {
 /// in the accent when it has the focus. `rows` 1 is a single line; `width` may be infinite.
 #[allow(clippy::too_many_arguments)]
 pub fn glass_input(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: f32, rows: usize, font_size: f32) -> Response {
+    glass_field(ui, id, text, hint, width, rows, font_size, false)
+}
+
+/// A one-line field like `glass_input` whose text is shown as dots (tokens, passwords).
+pub fn glass_secret(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: f32) -> Response {
+    glass_field(ui, id, text, hint, width, 1, 14.5, true)
+}
+
+#[allow(clippy::too_many_arguments, reason = "the two public forms above keep the calls short")]
+fn glass_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: f32, rows: usize, font_size: f32, password: bool) -> Response {
     let single = rows <= 1;
     let height = if single { (font_size + 24.0).max(40.0) } else { rows as f32 * (font_size + 8.0) + 22.0 };
     let width = if width.is_finite() { width } else { ui.available_width() };
@@ -920,6 +930,7 @@ pub fn glass_input(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, wid
     let resp = ui.put(
         inner,
         edit.id(id)
+            .password(password)
             .frame(false)
             .hint_text(egui::RichText::new(hint).color(TEXT_DIM))
             .font(FontId::proportional(font_size))

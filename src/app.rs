@@ -19,6 +19,7 @@ use crate::system::{NowPlaying, SysEvent, System};
 use crate::update::{self, Release, UpdateEv, Updater};
 use crate::transition::TransitionMode;
 use crate::discord::{Discord, DiscordCmd};
+use crate::scrobble::{ScrobbleCmd, ScrobbleEv, Service};
 use crate::eq::EqShared;
 use crate::link;
 use crate::model::{format_duration, Album, Artist, ArtistPage, CreditGroup, ImportTrack, Lyrics, Playlist, SearchResults, Track};
@@ -95,6 +96,7 @@ enum SettingsTab {
     Downloads,
     Appearance,
     Discord,
+    Scrobbling,
     Overlay,
     System,
     Shortcuts,
@@ -219,6 +221,16 @@ pub struct App {
     discord_quality: String,
     /// Which text field of the Discord settings was used last (a clicked variable goes there).
     discord_focus: usize,
+    scrobbler: crate::scrobble::Scrobbler,
+    /// How long the current song has really played (for scrobbling).
+    listen: crate::scrobble::Listen,
+    /// Linking Last.fm: the page where the listener allows it, while Oxytide waits.
+    lastfm_page: Option<String>,
+    /// The `ListenBrainz` token being typed, and whether it is being checked.
+    listenbrainz_input: String,
+    listenbrainz_checking: bool,
+    /// Why linking a scrobbling service failed last.
+    scrobble_note: Option<(crate::scrobble::Service, String)>,
     album_asked: HashSet<u64>,
     /// Pictures of artists whose songs did not bring one along (`None`: asked, nothing there yet).
     artist_pics: Lru<u64, Option<String>>,
@@ -442,6 +454,7 @@ impl App {
         let discord = Discord::spawn(cfg.discord);
         discord.send(DiscordCmd::KeepWhenPaused(cfg.discord_when_paused));
         discord.send(DiscordCmd::SetFormat(cfg.discord_format.clone()));
+        let scrobbler = crate::scrobble::Scrobbler::spawn(cfg.scrobble_accounts());
 
         let logged_in = cfg.is_logged_in();
         let mut downloads = crate::download::Downloads::new((!cfg.download_dir.is_empty()).then(|| std::path::PathBuf::from(&cfg.download_dir)));
@@ -466,6 +479,12 @@ impl App {
             album_meta: Lru::new(METADATA_ENTRIES),
             discord_quality: String::new(),
             discord_focus: 1,
+            scrobbler,
+            listen: crate::scrobble::Listen::default(),
+            lastfm_page: None,
+            listenbrainz_input: String::new(),
+            listenbrainz_checking: false,
+            scrobble_note: None,
             album_asked: HashSet::new(),
             artist_pics: Lru::new(METADATA_ENTRIES),
             discord_wait: None,
@@ -998,8 +1017,20 @@ impl App {
                         playing: self.playing,
                         position: self.position,
                     });
+                    if let Some(track) = &self.current {
+                        self.listen.start(track.id, self.position);
+                        if self.playing && self.cfg.scrobble_accounts().any() {
+                            self.scrobbler.send(ScrobbleCmd::NowPlaying(crate::scrobble::Song::of(track, self.duration)));
+                        }
+                    }
                 }
                 AudioEv::Progress { position, duration } => {
+                    if self.listen.progress(position, duration) && self.cfg.scrobble_accounts().any() {
+                        if let Some(track) = &self.current {
+                            let song = crate::scrobble::Song::of(track, duration);
+                            self.scrobbler.send(ScrobbleCmd::Scrobble { song, started: self.listen.started() });
+                        }
+                    }
                     if !self.scrubbing && self.loading.is_none() {
                         self.position = position;
                         self.position_at = Instant::now();
@@ -2315,9 +2346,60 @@ impl App {
 
     /// Everything that does not need a window: answers from the network and the audio engine, the
     /// desktop, updates, the overlay, links from other instances, saving.
+    /// News from the scrobbling thread: accounts linked or no longer valid.
+    fn handle_scrobbling(&mut self) {
+        while let Some(ev) = self.scrobbler.try_recv() {
+            match ev {
+                ScrobbleEv::LastfmOpen(page) => {
+                    open_url(&page);
+                    self.lastfm_page = Some(page);
+                }
+                ScrobbleEv::LastfmLinked { user, session } => {
+                    self.lastfm_page = None;
+                    self.scrobble_note = None;
+                    self.cfg.lastfm_user = user;
+                    self.cfg.lastfm_session = session;
+                    self.touch();
+                }
+                ScrobbleEv::ListenBrainzLinked { user, token } => {
+                    self.listenbrainz_checking = false;
+                    self.listenbrainz_input.clear();
+                    self.scrobble_note = None;
+                    self.cfg.listenbrainz_user = user;
+                    self.cfg.listenbrainz_token = token;
+                    self.touch();
+                }
+                ScrobbleEv::LinkFailed(service, why) => {
+                    match service {
+                        Service::Lastfm => self.lastfm_page = None,
+                        Service::ListenBrainz => self.listenbrainz_checking = false,
+                    }
+                    self.scrobble_note = Some((service, why));
+                }
+                ScrobbleEv::SignedOut(service) => {
+                    let name = match service {
+                        Service::Lastfm => {
+                            self.cfg.lastfm_user.clear();
+                            self.cfg.lastfm_session.clear();
+                            "Last.fm"
+                        }
+                        Service::ListenBrainz => {
+                            self.cfg.listenbrainz_user.clear();
+                            self.cfg.listenbrainz_token.clear();
+                            "ListenBrainz"
+                        }
+                    };
+                    self.touch();
+                    self.toast(format!("{name} no longer accepts the sign-in. Connect it again in the settings under Scrobbling."));
+                }
+            }
+        }
+    }
+
     fn tick(&mut self) {
         self.handle_net_events();
         self.handle_audio_events();
+        self.handle_scrobbling();
         self.handle_system();
         self.handle_updates();
         self.handle_overlay();
@@ -6511,6 +6593,7 @@ mod debug_shot {
                     Ok("equalizer") => super::SettingsTab::Equalizer,
                     Ok("appearance") => super::SettingsTab::Appearance,
                     Ok("discord") => super::SettingsTab::Discord,
+                    Ok("scrobbling") => super::SettingsTab::Scrobbling,
                     Ok("overlay") => super::SettingsTab::Overlay,
                     Ok("system") => super::SettingsTab::System,
                     Ok("downloads") => super::SettingsTab::Downloads,
