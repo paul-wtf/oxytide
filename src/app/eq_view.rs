@@ -19,12 +19,6 @@ use super::settings_kit::{divider, note, row, section, switch_row};
 use super::App;
 
 const DB_RANGE: f32 = MAX_GAIN_DB;
-/// How many dB the graph shows above and below 0: a little more than a band can do, so that a
-/// band at its limit and the curve's glow are not cut off at the edge.
-const SHOWN_DB: f32 = DB_RANGE + 2.5;
-/// The spectrum's range: from this quiet up to the loudest the analyser reports (+6 dB).
-const SPECTRUM_FLOOR_DB: f32 = -90.0;
-const SPECTRUM_TOP_DB: f32 = 6.0;
 const CURVE_POINTS: usize = 260;
 const GRAPH_HEIGHT: f32 = 270.0;
 const FADER_HEIGHT: f32 = 160.0;
@@ -177,8 +171,8 @@ impl App {
         let ln_span = (MAX_FREQ / MIN_FREQ).ln();
         let x_of = |f: f32| plot.left() + (f / MIN_FREQ).ln() / ln_span * plot.width();
         let f_of = |x: f32| MIN_FREQ * (MAX_FREQ / MIN_FREQ).powf(((x - plot.left()) / plot.width()).clamp(0.0, 1.0));
-        let y_of = |db: f32| plot.center().y - db / SHOWN_DB * plot.height() * 0.5;
-        let db_of = |y: f32| ((plot.center().y - y) / (plot.height() * 0.5) * SHOWN_DB).clamp(-MAX_GAIN_DB, MAX_GAIN_DB);
+        let y_of = |db: f32| plot.center().y - db / DB_RANGE * plot.height() * 0.5;
+        let db_of = |y: f32| ((plot.center().y - y) / (plot.height() * 0.5) * DB_RANGE).clamp(-MAX_GAIN_DB, MAX_GAIN_DB);
 
         let enabled = self.cfg.eq.enabled;
         let sr = self.eq_shared.sample_rate().max(8000.0);
@@ -201,15 +195,14 @@ impl App {
             painter.text(pos2(x, plot.bottom() + 8.0), Align2::CENTER_TOP, freq_label(f), FontId::proportional(10.5), TEXT_DIM);
         }
 
-        // what plays: the spectrum as a soft area that fades towards the bottom (scaled so that even
-        // the loudest a song gets stays below the top instead of flattening against it)
+        // what plays: the spectrum as a soft area that fades towards the bottom
         let spectrum = self.eq_shared.spectrum();
         let step = plot.width() / SPEC_BINS as f32;
         let tops: Vec<egui::Pos2> = spectrum
             .iter()
             .enumerate()
             .map(|(i, db)| {
-                let frac = ((db - SPECTRUM_FLOOR_DB) / (SPECTRUM_TOP_DB - SPECTRUM_FLOOR_DB)).clamp(0.0, 1.0);
+                let frac = ((db + 85.0) / 70.0).clamp(0.0, 1.0);
                 pos2(plot.left() + (i as f32 + 0.5) * step, plot.bottom() - frac * plot.height() * 0.85)
             })
             .collect();
@@ -220,7 +213,7 @@ impl App {
         let points: Vec<egui::Pos2> = curve
             .iter()
             .enumerate()
-            .map(|(i, db)| pos2(x_of(curve_freq(i, CURVE_POINTS)), y_of(db.clamp(-SHOWN_DB - 2.0, SHOWN_DB + 2.0))))
+            .map(|(i, db)| pos2(x_of(curve_freq(i, CURVE_POINTS)), y_of(db.clamp(-DB_RANGE - 4.0, DB_RANGE + 4.0))))
             .collect();
         clipped.add(area(&points, y_of(0.0), with_alpha(tone, 70), with_alpha(tone, 6)));
         // the chosen band on its own
