@@ -3860,7 +3860,7 @@ impl App {
         // the parts come in one after the other
         let age = self.rewind_since.elapsed().as_secs_f32();
         let appear = |i: f32| ((age - i * 0.25) / 0.45).clamp(0.0, 1.0);
-        if age < 3.0 {
+        if age < 3.5 {
             ui.ctx().request_repaint();
         }
         let top = rewind.top_artists();
@@ -3918,11 +3918,32 @@ impl App {
             ui.add_space(20.0);
         }
 
-        // 4. the months
+        // 4. TIDAL's playlists of the year's and the months' most played songs
+        let mut act: Option<(Playlist, PlAction)> = None;
+        if !rewind.playlists.is_empty() {
+            ui.scope(|ui| {
+                ui.multiply_opacity(appear(3.0));
+                section_title(ui, "Your most played songs");
+                ui.horizontal_wrapped(|ui| {
+                    for pl in &rewind.playlists {
+                        let url = pl.cover_url();
+                        let sub = pl.description.clone().unwrap_or_default();
+                        let st = self.card_state(&pl.uuid);
+                        if let Some(a) = media_card(ui, &self.textures, url.as_deref(), false, false, &pl.title, &sub, &st) {
+                            act = Some((pl.clone(), a));
+                        }
+                        want.extend(url);
+                    }
+                });
+            });
+            ui.add_space(20.0);
+        }
+
+        // 5. the months
         ui.scope(|ui| {
-            ui.multiply_opacity(appear(3.0));
+            ui.multiply_opacity(appear(4.0));
             section_title(ui, "Month by month");
-            if let Some(m) = month_bars(ui, &rewind, self.rewind_month, appear(3.0)) {
+            if let Some(m) = month_bars(ui, &rewind, self.rewind_month, appear(4.0)) {
                 self.rewind_month = if self.rewind_month == Some(m) { None } else { Some(m) };
             }
             if let Some(month) = self.rewind_month.and_then(|m| rewind.months.iter().find(|x| x.month == m)) {
@@ -3937,13 +3958,16 @@ impl App {
         });
         ui.add_space(16.0);
         ui.label(
-            RichText::new("Counted by TIDAL (My Activity). TIDAL does not give apps your top songs, genres or minutes, so they are not shown here.")
+            RichText::new("Counted by TIDAL (My Activity). TIDAL does not give apps your genres or minutes, so they are not shown here.")
                 .size(12.0)
                 .color(TEXT_DIM),
         );
         self.request_all(want);
         if let Some(artist) = open_artist {
             self.open_artist(artist.id, Some(artist));
+        }
+        if let Some((pl, action)) = act {
+            self.apply_pl_action(pl, action);
         }
     }
 

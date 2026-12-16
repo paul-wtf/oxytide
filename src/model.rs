@@ -378,6 +378,9 @@ pub struct Rewind {
     pub years: Vec<i32>,
     /// The months of the year, oldest first.
     pub months: Vec<ActivityMonth>,
+    /// TIDAL's playlists of the songs played most: the year's, then its months' (newest first).
+    #[serde(default)]
+    pub playlists: Vec<Playlist>,
 }
 
 impl Rewind {
@@ -415,6 +418,7 @@ mod rewind_tests {
                 ActivityMonth { year: 2026, month: 1, title: "Jan".into(), streams: 10, artists: vec![(a(1, "A"), 6), (a(2, "B"), 4)] },
                 ActivityMonth { year: 2026, month: 2, title: "Feb".into(), streams: 20, artists: vec![(a(2, "B"), 15), (a(3, "C"), 5)] },
             ],
+            playlists: Vec::new(),
         };
         assert_eq!(r.streams(), 30);
         let top: Vec<(u64, u64)> = r.top_artists().iter().map(|(a, n)| (a.id, *n)).collect();

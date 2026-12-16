@@ -340,7 +340,7 @@ fn rewind(year: i32) -> crate::model::Rewind {
             crate::model::ActivityMonth { year, month, title: format!("Month {month}"), streams, artists }
         })
         .collect();
-    crate::model::Rewind { year, years: vec![2026, 2025], months }
+    crate::model::Rewind { year, years: vec![2026, 2025], months, playlists: Vec::new() }
 }
 
 // ------------------------------------------------------------------- worker

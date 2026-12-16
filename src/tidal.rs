@@ -1023,7 +1023,31 @@ impl TidalClient {
             months.push(crate::model::ActivityMonth { year: y, month, title, streams, artists });
         }
         months.sort_by_key(|m| m.month);
-        Ok(crate::model::Rewind { year, years, months })
+        let playlists = match self.history_mixes_dated().await {
+            Ok(list) => {
+                let y = year.to_string();
+                list.into_iter().filter(|(date, _)| date.split('-').next() == Some(y.as_str())).map(|(_, p)| p).collect()
+            }
+            Err(e) => {
+                log::debug!("no listening history playlists: {}", crate::http::describe(&e));
+                Vec::new()
+            }
+        };
+        Ok(crate::model::Rewind { year, years, months, playlists })
+    }
+
+    /// TIDAL's playlists of the songs the account played most: of all time, of each year and of
+    /// each month, newest first (the "Your listening history" of TIDAL's home page).
+    pub async fn history_mixes(&mut self) -> Result<Vec<Playlist>> {
+        Ok(self.history_mixes_dated().await?.into_iter().map(|(_, p)| p).collect())
+    }
+
+    /// The same, each with its date: `2026-11`, `2026` or `alltime`.
+    async fn history_mixes_dated(&mut self) -> Result<Vec<(String, Playlist)>> {
+        let cc = self.country_code.clone();
+        let query = [("countryCode", cc.as_str()), ("locale", "en_US"), ("deviceType", "BROWSER"), ("platform", "WEB"), ("limit", "50")];
+        let page = self.get_value(&format!("{API_V2_URL}/home/pages/HISTORY_MIXES/view-all"), &query).await?;
+        Ok(page.get("items").and_then(Value::as_array).map_or_default(|items| items.iter().filter_map(parse_history_mix).collect()))
     }
 
     pub async fn home_sections(&mut self) -> Result<Vec<(String, Vec<Playlist>)>> {
@@ -1050,6 +1074,11 @@ impl TidalClient {
         }
         if !mixes.is_empty() {
             sections.push(("Mixes for you".to_string(), mixes));
+        }
+        match self.history_mixes().await {
+            Ok(history) if !history.is_empty() => sections.push(("Your listening history".to_string(), history)),
+            Ok(_) => {}
+            Err(e) => log::debug!("no listening history playlists: {}", crate::http::describe(&e)),
         }
 
         if let Ok(home) = self.get_value(&format!("{API_URL}/pages/home"), &query).await {
@@ -1277,6 +1306,36 @@ fn parse_mix(value: &Value) -> Option<Playlist> {
     })
 }
 
+/// One of TIDAL's "most listened" mixes (of all time, a year or a month), with its date, as a
+/// playlist with the id `mix:<id>`.
+fn parse_history_mix(item: &Value) -> Option<(String, Playlist)> {
+    if item.get("type").and_then(Value::as_str) != Some("MIX") {
+        return None;
+    }
+    let data = item.get("data")?;
+    let id = data.get("id")?.as_str()?;
+    let date = data.get("mixDate").and_then(Value::as_str).unwrap_or_default().to_string();
+    let shown = data.get("titleTextInfo").and_then(|t| t.get("text")).and_then(Value::as_str).filter(|t| !t.is_empty());
+    let (title, description) = match data.get("type").and_then(Value::as_str)? {
+        "HISTORY_ALLTIME_MIX" => (shown.unwrap_or("My Most Listened").to_string(), "Of all time".to_string()),
+        "HISTORY_YEARLY_MIX" => (format!("Rewind {}", shown.unwrap_or(&date)), "Your most played of the year".to_string()),
+        "HISTORY_MONTHLY_MIX" => (shown?.to_string(), "Your most played of the month".to_string()),
+        _ => return None,
+    };
+    let image = data.get("mixImages").and_then(Value::as_array).and_then(|images| {
+        images.iter().find(|i| i.get("size").and_then(Value::as_str) == Some("MEDIUM")).or_else(|| images.first())
+    });
+    let playlist = Playlist {
+        uuid: format!("mix:{id}"),
+        title,
+        description: Some(description),
+        square_image: image.and_then(|i| i.get("url")).and_then(Value::as_str).map(str::to_string),
+        creator: Some(PlaylistCreator { id: None, name: Some("TIDAL".into()) }),
+        ..Default::default()
+    };
+    Some((date, playlist))
+}
+
 fn parse_playlist(value: &Value) -> Option<Playlist> {
     let mut playlist: Playlist = serde_json::from_value(value.clone()).ok()?;
     if playlist.square_image.is_none() {
@@ -1339,6 +1398,7 @@ mod live_tests {
             c.set_tokens(&tokens);
             let r = c.rewind(None).await.unwrap();
             println!("year {} of {:?}: {} months, {} streams, {} artists", r.year, r.years, r.months.len(), r.streams(), r.top_artists().len());
+            println!("playlists {:?}", r.playlists.iter().map(|p| &p.title).collect::<Vec<_>>());
             assert!(!r.months.is_empty() && r.top_artists().iter().all(|(a, _)| a.id != 0 && !a.name.is_empty()));
         });
     }
@@ -1543,3 +1603,22 @@ mod live {
     }
 }
 
+#[cfg(test)]
+mod history_tests {
+    use super::parse_history_mix;
+    use serde_json::json;
+
+    #[test]
+    fn listening_history_mixes_become_playlists() {
+        let month = json!({"type": "MIX", "data": {"type": "HISTORY_MONTHLY_MIX", "id": "008f", "mixDate": "2026-11",
+            "titleTextInfo": {"text": "November 2026"},
+            "mixImages": [{"size": "SMALL", "url": "s"}, {"size": "MEDIUM", "url": "m"}]}});
+        let (date, p) = parse_history_mix(&month).unwrap();
+        assert_eq!((date.as_str(), p.uuid.as_str(), p.title.as_str(), p.square_image.as_deref()), ("2026-11", "mix:008f", "November 2026", Some("m")));
+        let year = json!({"type": "MIX", "data": {"type": "HISTORY_YEARLY_MIX", "id": "0094", "mixDate": "2026", "titleTextInfo": {"text": "2026"}}});
+        assert_eq!(parse_history_mix(&year).unwrap().1.title, "Rewind 2026");
+        // other mixes and other items are not part of it
+        assert!(parse_history_mix(&json!({"type": "MIX", "data": {"type": "TRACK_MIX", "id": "1"}})).is_none());
+        assert!(parse_history_mix(&json!({"type": "PLAYLIST", "data": {}})).is_none());
+    }
+}
