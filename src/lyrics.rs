@@ -40,6 +40,8 @@ const ROW_HEIGHT: f32 = 42.0;
 const LINE_GAP: f32 = 26.0;
 /// Space left of the text (the column keeps the place it always had).
 const TEXT_INSET: f32 = 36.0;
+/// The glow around the sung line: rings of faint copies (distance in points, opacity).
+const GLOW: [(f32, f32); 2] = [(1.3, 0.016), (3.6, 0.007)];
 /// Seconds after the last manual scroll before the column follows the song again.
 const MANUAL_HOLD: f64 = 2.8;
 
@@ -187,7 +189,8 @@ impl View {
                     seek = Some(line.start);
                 }
             }
-            let base = (0.20 + 0.34 * falloff + if hovered { 0.16 } else { 0.0 }).clamp(0.0, 1.0) * edge;
+            // the other lines stay well below the sung one, so it stands out at a glance
+            let base = (0.14 + 0.15 * falloff + if hovered { 0.16 } else { 0.0 }).clamp(0.0, 1.0) * edge;
 
             if line.words.is_empty() {
                 // instrumental break: three dots that light up one after the other
@@ -218,7 +221,13 @@ impl View {
                     }
                     continue;
                 }
-                // the sung line is bright from its first moment
+                // the sung line is bright from its first moment, with a faint glow around it
+                for (radius, alpha) in GLOW {
+                    for k in 0..8 {
+                        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                        painter.text(pos + egui::vec2(a.cos(), a.sin()) * radius, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(TEXT, alpha * edge));
+                    }
+                }
                 painter.text(pos, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(TEXT, edge));
             }
         }
