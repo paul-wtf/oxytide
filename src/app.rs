@@ -2032,6 +2032,7 @@ impl App {
         let features = crate::overlay::Features {
             page: self.cfg.overlay,
             api: self.cfg.overlay_api,
+            any_origin: self.cfg.overlay_any_origin,
         };
         self.overlay.apply(features.any(), self.cfg.overlay_port, self.cfg.overlay_lan);
         self.overlay.set_features(features);
@@ -4876,6 +4877,16 @@ impl App {
                 if ui::checkbox(ui, &mut lan, "Reachable from other devices (listen on 0.0.0.0)").changed() {
                     self.cfg.overlay_lan = lan;
                     self.touch();
+                }
+                let mut any_origin = self.cfg.overlay_any_origin;
+                if ui::checkbox(ui, &mut any_origin, "Allow any website to read the API").changed() {
+                    self.cfg.overlay_any_origin = any_origin;
+                    self.touch();
+                }
+                if self.cfg.overlay_any_origin {
+                    ui.label(
+                        RichText::new("Every web page open in your browser can then see what you play.").size(12.5).color(TEXT_DIM),
+                    );
                 }
                 if self.cfg.overlay_lan {
                     ui.label(

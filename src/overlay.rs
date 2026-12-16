@@ -54,6 +54,8 @@ pub struct Song {
 pub struct Features {
     pub page: bool,
     pub api: bool,
+    /// Pages from any site may read the answers (CORS for every origin).
+    pub any_origin: bool,
 }
 
 impl Features {
@@ -213,35 +215,69 @@ fn handle(mut stream: TcpStream, shared: &Mutex<Shared>) -> std::io::Result<()> 
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let path = target.split('?').next().unwrap_or("");
     if method != "GET" && method != "HEAD" {
-        return respond(&mut stream, "405 Method Not Allowed", "text/plain", "");
+        return respond(&mut stream, "405 Method Not Allowed", "text/plain", "", None);
     }
     let features = shared.lock().map(|s| s.features).unwrap_or_default();
+    let header = |name: &str| {
+        request.lines().skip(1).take_while(|l| !l.is_empty()).find_map(|l| {
+            let (key, value) = l.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+        })
+    };
+    // a name that is not an address could point at us through someone else's DNS (rebinding)
+    let Some(host) = header("Host").filter(|h| host_allowed(h)) else {
+        return respond(&mut stream, "421 Misdirected Request", "text/plain", "use the address, not a name", None);
+    };
+    let origin = header("Origin");
+    let cors = match origin.as_deref() {
+        None => None,
+        Some(o) if features.any_origin => Some(o.to_string()),
+        Some("null") => Some("null".to_string()),
+        Some(o) if o.strip_prefix("http://") == Some(host.as_str()) => Some(o.to_string()),
+        Some(_) => return respond(&mut stream, "403 Forbidden", "application/json", r#"{"error":"other websites may not read this (see Oxytide's settings)"}"#, None),
+    };
+    let cors = cors.as_deref();
     let allowed = match path {
         "/" | "/index.html" | "/overlay.json" => features.page,
         p if p.starts_with("/api/") => features.api,
         _ => true,
     };
     if !allowed {
-        return respond(&mut stream, "404 Not Found", "application/json", r#"{"error":"switched off in Oxytide's settings"}"#);
+        return respond(&mut stream, "404 Not Found", "application/json", r#"{"error":"switched off in Oxytide's settings"}"#, cors);
     }
     match path {
-        "/" | "/index.html" => respond(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE),
+        "/" | "/index.html" => respond(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE, cors),
         "/overlay.json" | "/api/now" => {
             let body = snapshot(shared).to_string();
-            respond(&mut stream, "200 OK", "application/json", &body)
+            respond(&mut stream, "200 OK", "application/json", &body, cors)
         }
         "/api/cover" => {
             let cover = shared.lock().ok().and_then(|s| s.cover.as_ref().and_then(|(_, c)| c.as_ref().map(|c| c.bytes.clone())));
             match cover {
                 Some(bytes) => {
                     let kind = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png" } else { "image/jpeg" };
-                    respond_bytes(&mut stream, "200 OK", kind, "", &bytes)
+                    respond_bytes(&mut stream, "200 OK", kind, cors, &bytes)
                 }
-                None => respond(&mut stream, "404 Not Found", "application/json", r#"{"error":"no cover"}"#),
+                None => respond(&mut stream, "404 Not Found", "application/json", r#"{"error":"no cover"}"#, cors),
             }
         }
-        _ => respond(&mut stream, "404 Not Found", "text/plain", "not found"),
+        _ => respond(&mut stream, "404 Not Found", "text/plain", "not found", cors),
     }
+}
+
+/// A `Host` the server answers to: `localhost` or an IP address, with or without the port.
+fn host_allowed(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        // [v6]:port
+        return rest.split_once(']').is_some_and(|(ip, port)| ip.parse::<std::net::Ipv6Addr>().is_ok() && (port.is_empty() || port.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok())));
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if port.parse::<u16>().is_ok() => name,
+            Some(_) => return false,
+            None => host,
+        }
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<Ipv4Addr>().is_ok()
 }
 
 fn fetch_cover(url: &str) -> Option<Cover> {
@@ -281,14 +317,20 @@ fn snapshot(shared: &Mutex<Shared>) -> serde_json::Value {
     })
 }
 
-fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &str) -> std::io::Result<()> {
-    respond_bytes(stream, status, kind, "", body.as_bytes())
+fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &str, cors: Option<&str>) -> std::io::Result<()> {
+    respond_bytes(stream, status, kind, cors, body.as_bytes())
 }
 
-fn respond_bytes(stream: &mut TcpStream, status: &str, kind: &str, extra: &str, body: &[u8]) -> std::io::Result<()> {
+/// `cors`: the origin that may read the answer (none: only pages from this server, OBS and tools).
+fn respond_bytes(stream: &mut TcpStream, status: &str, kind: &str, cors: Option<&str>, body: &[u8]) -> std::io::Result<()> {
+    // the origin came from the request: keep it to one header line
+    let cors = cors
+        .filter(|o| o.bytes().all(|b| b.is_ascii_graphic()))
+        .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
+        .unwrap_or_else(|| "Vary: Origin\r\n".to_string());
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
-         Access-Control-Allow-Origin: *\r\n{extra}Connection: close\r\n\r\n",
+         X-Content-Type-Options: nosniff\r\n{cors}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -301,8 +343,12 @@ mod tests {
     use super::*;
 
     fn get(port: u16, path: &str) -> String {
+        raw(port, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"))
+    }
+
+    fn raw(port: u16, request: &str) -> String {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        s.write_all(request.as_bytes()).unwrap();
         let mut out = Vec::new();
         s.read_to_end(&mut out).unwrap();
         String::from_utf8_lossy(&out).into_owned()
@@ -315,7 +361,7 @@ mod tests {
     #[test]
     fn serves_page_and_api_independently() {
         let mut o = Overlay::new();
-        o.set_features(Features { page: true, api: true });
+        o.set_features(Features { page: true, api: true, any_origin: false });
         o.apply(true, 47231, false);
         assert!(o.running(), "{:?}", o.error);
         assert!(get(47231, "/").contains("<title>"));
@@ -328,11 +374,11 @@ mod tests {
         assert!(get(47231, "/card.rgba").starts_with("HTTP/1.1 404"), "the recorder card is gone");
         assert!(get(47231, "/nope").starts_with("HTTP/1.1 404"));
 
-        o.set_features(Features { page: false, api: true });
+        o.set_features(Features { page: false, api: true, any_origin: false });
         assert!(get(47231, "/").contains("switched off"));
         assert!(get(47231, "/overlay.json").contains("switched off"));
         assert!(get(47231, "/api/now").contains("\"title\":\"T\""));
-        o.set_features(Features { page: true, api: false });
+        o.set_features(Features { page: true, api: false, any_origin: false });
         assert!(get(47231, "/api/now").contains("switched off"));
         assert!(get(47231, "/overlay.json").contains("\"title\":\"T\""));
 
@@ -345,7 +391,7 @@ mod tests {
     #[ignore = "needs the network"]
     fn serves_the_cover() {
         let mut o = Overlay::new();
-        o.set_features(Features { page: false, api: true });
+        o.set_features(Features { page: false, api: true, any_origin: false });
         o.apply(true, 47232, false);
         let mut b = brief(1, "T");
         b.cover = "https://resources.tidal.com/images/bdc3106f/c00d/4ff6/8df2/7139ec2ca491/320x320.jpg".into();
@@ -371,11 +417,47 @@ mod tests {
             return;
         }
         let mut o = Overlay::new();
-        o.set_features(Features { page: true, api: false });
+        o.set_features(Features { page: true, api: false, any_origin: false });
         o.apply(true, 47233, false);
         assert!(TcpStream::connect((lan.as_str(), 47233)).is_err(), "closed to the network by default");
         o.apply(true, 47233, true);
         assert!(TcpStream::connect((lan.as_str(), 47233)).is_ok(), "open on {lan}");
         assert!(TcpStream::connect(("127.0.0.1", 47233)).is_ok());
+    }
+
+    #[test]
+    fn only_addresses_are_accepted_as_host() {
+        for ok in ["127.0.0.1:4723", "localhost:4723", "LOCALHOST", "192.168.1.20:4723", "[::1]:4723", "[::1]"] {
+            assert!(host_allowed(ok), "{ok}");
+        }
+        for bad in ["evil.example:4723", "evil.example", "127.0.0.1.nip.io:4723", "localhost:x", "", "[::1]x", "[evil]:1"] {
+            assert!(!host_allowed(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn other_websites_may_not_read_the_api() {
+        let mut o = Overlay::new();
+        o.set_features(Features { page: true, api: true, any_origin: false });
+        o.apply(true, 47234, false);
+        let ask = |host: &str, origin: Option<&str>| {
+            let origin = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
+            raw(47234, &format!("GET /api/now HTTP/1.1\r\nHost: {host}\r\n{origin}\r\n"))
+        };
+        // OBS, curl: no origin, no CORS header needed
+        let plain = ask("127.0.0.1:47234", None);
+        assert!(plain.starts_with("HTTP/1.1 200") && !plain.contains("Access-Control-Allow-Origin"), "{plain}");
+        // the overlay page itself and local files
+        assert!(ask("127.0.0.1:47234", Some("http://127.0.0.1:47234")).contains("Access-Control-Allow-Origin: http://127.0.0.1:47234"));
+        assert!(ask("127.0.0.1:47234", Some("null")).contains("Access-Control-Allow-Origin: null"));
+        // another site, and DNS rebinding
+        assert!(ask("127.0.0.1:47234", Some("https://evil.example")).starts_with("HTTP/1.1 403"));
+        assert!(ask("evil.example:47234", Some("http://evil.example:47234")).starts_with("HTTP/1.1 421"));
+        assert!(raw(47234, "GET /api/now HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 421"), "no Host");
+        // switched on in the settings
+        o.set_features(Features { page: true, api: true, any_origin: true });
+        assert!(ask("127.0.0.1:47234", Some("https://widgets.example")).contains("Access-Control-Allow-Origin: https://widgets.example"));
+        assert!(ask("evil.example:47234", None).starts_with("HTTP/1.1 421"), "rebinding stays refused");
+        o.apply(false, 47234, false);
     }
 }
