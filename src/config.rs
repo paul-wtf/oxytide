@@ -84,6 +84,8 @@ pub struct Settings {
     pub download_min_free_gb: f32,
     /// Downloads wait until this is switched off again.
     pub downloads_paused: bool,
+    /// Told once that there is no tray icon on this desktop.
+    pub no_tray_noted: bool,
 
     pub eq: EqSettings,
     pub recent_searches: Vec<String>,
@@ -174,6 +176,7 @@ impl Default for Settings {
             download_limit_gb: 0.0,
             download_min_free_gb: 2.0,
             downloads_paused: false,
+            no_tray_noted: false,
             eq: EqSettings::default(),
             recent_searches: Vec::new(),
             sidebar_expanded: false,

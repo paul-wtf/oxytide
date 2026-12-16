@@ -1,6 +1,8 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 //! oxytide — a simple, native TIDAL client built with egui.
 
+#[cfg(target_os = "linux")]
+mod activation;
 mod animcover;
 mod app;
 mod audio;
@@ -42,6 +44,8 @@ mod transition;
 mod ui;
 mod update;
 mod wake;
+#[cfg(target_os = "linux")]
+mod xembed;
 
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,oxytide=info")).init();
@@ -66,15 +70,32 @@ fn main() -> eframe::Result<()> {
 
     // `oxytide <spotify/tidal link>`: hand over to a running instance if there is one.
     let link_arg = std::env::args().skip(1).find(|a| link::parse(a).is_some());
+    // `--show`, `--play-pause`, `--next`, `--previous`, `--quit` (the launcher's actions)
+    let command = std::env::args().skip(1).find_map(|a| ipc::command_of(&a));
     // screenshot runs (debug builds) stay out of a running instance's way
     let screenshot = cfg!(debug_assertions)
         && (std::env::var_os("OXYTIDE_SHOT").is_some()
            
             || std::env::var_os("OXYTIDE_DEMO").is_some());
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--uninstall") {
+        desktop::windows::uninstall();
+        return Ok(());
+    }
     if !screenshot {
-        if ipc::forward(link_arg.as_deref().unwrap_or("focus")) {
+        let message = command.map(str::to_string).or_else(|| link_arg.clone()).unwrap_or_else(|| "focus".into());
+        if ipc::forward(&message) {
             return Ok(());
         }
+        if command.is_some_and(|c| c != "show") {
+            // nothing runs that could play, skip or end
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if desktop::windows::install_if_needed() {
+            return Ok(());
+        }
+
         cleanup::spawn();
         let handler = config::Settings::load().link_handler;
         std::thread::spawn(move || {
@@ -82,10 +103,13 @@ fn main() -> eframe::Result<()> {
             #[cfg(windows)]
             {
                 desktop::windows::ensure_start_menu_entry();
+                desktop::windows::register_uninstall();
             }
         });
     }
 
+    #[cfg(unix)]
+    watch_signals();
     let mut app = app::App::new(link_arg);
     let mut first = true;
     loop {
@@ -116,6 +140,29 @@ fn main() -> eframe::Result<()> {
     }
     app.finish();
     Ok(())
+}
+
+/// SIGTERM (logout, shutdown, `kill`), SIGINT and SIGHUP end the app as its Quit does: the
+/// position is saved first.
+#[cfg(unix)]
+fn watch_signals() {
+    let spawned = std::thread::Builder::new().name("oxytide-signals".into()).spawn(|| {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        rt.block_on(async {
+            use tokio::signal::unix::{signal, SignalKind};
+            let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup())) else { return };
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+                _ = hup.recv() => {}
+            }
+            log::info!("asked to quit by a signal");
+            wake::request_quit();
+        });
+    });
+    if let Err(e) = spawned {
+        log::warn!("signals are not watched: {e}");
+    }
 }
 
 fn native_options() -> eframe::NativeOptions {

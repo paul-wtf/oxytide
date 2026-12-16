@@ -10,6 +10,20 @@ use std::time::Duration;
 
 static COUNT: Mutex<u64> = Mutex::new(0);
 static CHANGED: Condvar = Condvar::new();
+/// A signal (SIGTERM, SIGINT, SIGHUP) asked the app to end.
+static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask the app to end (it saves and closes on its next tick).
+#[cfg_attr(not(unix), allow(dead_code, reason = "only Unix signals ask for it"))]
+pub fn request_quit() {
+    QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
+    wake();
+}
+
+pub fn quit_requested() -> bool {
+    QUIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The open window, which draws its next frame when woken.
 static WINDOW: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 

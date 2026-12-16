@@ -2944,7 +2944,12 @@ dependencies = [
  "tokio",
  "toml",
  "tray-icon",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-sys",
  "windows-sys 0.61.2",
+ "x11rb",
  "zbus",
 ]
 

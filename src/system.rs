@@ -30,6 +30,9 @@ pub enum SysEvent {
     /// Tray icon clicked: show the window, or hide it when it is in front.
     ToggleWindow,
     Quit,
+    /// There is no tray to show the icon in.
+    #[cfg_attr(windows, allow(dead_code, reason = "Windows always has its notification area"))]
+    NoTray,
 }
 
 /// What the desktop should display for the current track.
@@ -397,11 +400,34 @@ mod tray {
             let spawned = std::thread::Builder::new().name("oxytide-tray".into()).spawn(move || {
                 let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
                 runtime.block_on(async move {
-                    let tray = Item { notifier, playing: false };
-                    let handle = match tray.spawn().await {
+                    let forced_xembed = cfg!(debug_assertions) && std::env::var_os("OXYTIDE_XEMBED").is_some();
+                    let tray = Item { notifier: notifier.clone(), playing: false };
+                    let spawned = if forced_xembed { Err("XEmbed forced".to_string()) } else { tray.spawn().await.map_err(|e| e.to_string()) };
+                    let handle = match spawned {
                         Ok(handle) => handle,
                         Err(e) => {
-                            log::warn!("tray icon unavailable: {e}");
+                            log::info!("no StatusNotifierItem host ({e}); trying the X11 tray");
+                            let clicks = notifier.clone();
+                            let xembed = icon_rgba(crate::xembed::ICON_SIZE).ok_or_else(|| "no icon".to_string()).and_then(|(rgba, _, _)| {
+                                crate::xembed::XEmbedTray::start(rgba, move |click| {
+                                    clicks.send(match click {
+                                        crate::xembed::Click::Window => SysEvent::ToggleWindow,
+                                        crate::xembed::Click::PlayPause => SysEvent::Toggle,
+                                    });
+                                })
+                            });
+                            match xembed {
+                                Ok(icon) => {
+                                    log::info!("tray icon docked in the X11 system tray");
+                                    // it stays docked until the tray is switched off
+                                    let _ = (&mut stop_rx).await;
+                                    drop(icon);
+                                }
+                                Err(e) => {
+                                    log::warn!("tray icon unavailable: {e}");
+                                    notifier.send(SysEvent::NoTray);
+                                }
+                            }
                             return;
                         }
                     };

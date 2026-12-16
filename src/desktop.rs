@@ -39,8 +39,12 @@ pub fn set_link_handler(enabled: bool) {
     let content = format!(
         "[Desktop Entry]\nType=Application\nName=Oxytide\nComment=A simple, native TIDAL client\n\
          Exec=\"{}\" %u\nIcon=oxytide\nTerminal=false\nCategories=AudioVideo;Audio;Player;\n\
-         {mime}StartupWMClass=oxytide\n",
-        desktop_quote(&exe.to_string_lossy())
+         {mime}StartupWMClass=oxytide\nActions=PlayPause;Next;Previous;Show;Quit;\n{actions}",
+        desktop_quote(&exe.to_string_lossy()),
+        actions = [("PlayPause", "Play/Pause", "--play-pause"), ("Next", "Next", "--next"), ("Previous", "Previous", "--previous"), ("Show", "Show window", "--show"), ("Quit", "Quit", "--quit")]
+            .iter()
+            .map(|(id, name, flag)| format!("\n[Desktop Action {id}]\nName={name}\nExec=\"{}\" {flag}\n", desktop_quote(&exe.to_string_lossy())))
+            .collect::<String>()
     );
     install_icon();
     let changed = std::fs::read_to_string(&path).map_or(true, |old| old != content);
@@ -184,6 +188,90 @@ pub mod windows {
                 }
             }
         }
+    }
+
+    /// Where Oxytide lives once installed: `%LOCALAPPDATA%\\Programs\\Oxytide\\Oxytide.exe`.
+    fn install_path() -> Option<std::path::PathBuf> {
+        Some(dirs::data_local_dir()?.join("Programs").join("Oxytide").join("Oxytide.exe"))
+    }
+
+    /// Started from somewhere else (the downloads folder): copy the program to its place and start
+    /// it from there. Returns true when that copy now runs and this process should end. A
+    /// `portable.txt` next to the program or `--no-install` keep it where it is.
+    pub fn install_if_needed() -> bool {
+        let (Some(exe), Some(target)) = (super::current_exe(), install_path()) else { return false };
+        let portable = exe.parent().is_some_and(|d| d.join("portable.txt").exists());
+        if portable || std::env::args().any(|a| a == "--no-install") {
+            return false;
+        }
+        let same = |a: &std::path::Path, b: &std::path::Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+        if same(&exe, &target) {
+            return false;
+        }
+        let Some(dir) = target.parent() else { return false };
+        let tmp = dir.join("Oxytide.exe.new");
+        let copied = std::fs::create_dir_all(dir).and_then(|()| std::fs::copy(&exe, &tmp)).and_then(|_| std::fs::rename(&tmp, &target));
+        if let Err(e) = copied {
+            log::warn!("could not install to {}: {e}", target.display());
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        let started = std::process::Command::new(&target)
+            .args(std::env::args_os().skip(1))
+            .env("OXYTIDE_INSTALLED_FROM", &exe)
+            .spawn()
+            .is_ok();
+        if !started {
+            log::warn!("could not start the installed copy");
+        }
+        started
+    }
+
+    fn reg(args: &[&str]) {
+        let _ = std::process::Command::new("reg").args(args).creation_flags(CREATE_NO_WINDOW).status();
+    }
+
+    const UNINSTALL_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Oxytide";
+
+    /// The entry in "Installed apps", so Oxytide can be removed like other programs.
+    pub fn register_uninstall() {
+        let Some(exe) = super::current_exe() else { return };
+        let exe = exe.to_string_lossy().into_owned();
+        let dir = std::path::Path::new(&exe).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        let quoted = format!("\"{exe}\"");
+        for (name, value) in [
+            ("DisplayName", "Oxytide".to_string()),
+            ("DisplayVersion", env!("CARGO_PKG_VERSION").to_string()),
+            ("Publisher", "Oxytide".to_string()),
+            ("DisplayIcon", format!("{quoted},0")),
+            ("InstallLocation", dir),
+            ("UninstallString", format!("{quoted} --uninstall")),
+        ] {
+            reg(&["add", UNINSTALL_KEY, "/v", name, "/t", "REG_SZ", "/d", &value, "/f"]);
+        }
+        reg(&["add", UNINSTALL_KEY, "/v", "NoModify", "/t", "REG_DWORD", "/d", "1", "/f"]);
+        reg(&["add", UNINSTALL_KEY, "/v", "NoRepair", "/t", "REG_DWORD", "/d", "1", "/f"]);
+    }
+
+    /// `--uninstall`: remove the link handler, the Start menu entry, the "Installed apps" entry and
+    /// the program folder (once this process has ended). Settings and downloads stay.
+    pub fn uninstall() {
+        super::set_link_handler(false);
+        if let Some(link) = dirs::data_dir().map(|d| d.join("Microsoft\\Windows\\Start Menu\\Programs\\Oxytide.lnk")) {
+            let _ = std::fs::remove_file(link);
+        }
+        reg(&["delete", UNINSTALL_KEY, "/f"]);
+        let Some(dir) = install_path().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) else { return };
+        // the folder reaches PowerShell as an environment variable, never as part of the script
+        let script = "Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:OXYTIDE_DIR -Recurse -Force";
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .env("OXYTIDE_DIR", &dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
 
     /// The Start menu entry, pointing at this program. Made (or corrected) in the background when

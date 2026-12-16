@@ -261,6 +261,13 @@ pub struct App {
     rewind_loading: bool,
     rewind_month: Option<u32>,
     rewind_since: Instant,
+    /// The open window's Wayland surface, and a token to bring it to the front with.
+    #[cfg(target_os = "linux")]
+    surface: Option<crate::activation::Surface>,
+    #[cfg(target_os = "linux")]
+    activation_token: Option<String>,
+    /// The desktop has no tray for the icon.
+    no_tray: bool,
     /// The folder dialog for downloads, while it is open.
     download_pick: Option<std::sync::mpsc::Receiver<std::path::PathBuf>>,
     dialog: Option<Dialog>,
@@ -482,6 +489,11 @@ impl App {
             library_downloads: false,
             confirm_clear_downloads: false,
             download_pick: None,
+            no_tray: false,
+            #[cfg(target_os = "linux")]
+            surface: None,
+            #[cfg(target_os = "linux")]
+            activation_token: None,
             rewind: None,
             rewind_loading: false,
             rewind_month: None,
@@ -645,6 +657,10 @@ impl App {
         }
         if let Some(text) = start_link {
             app.open_external(&text);
+        }
+        #[cfg(windows)]
+        if let Some(from) = std::env::var_os("OXYTIDE_INSTALLED_FROM") {
+            app.toast(format!("Oxytide is installed. You can delete the downloaded file ({}).", std::path::Path::new(&from).display()));
         }
         app
     }
@@ -1745,6 +1761,47 @@ impl App {
 
     /// Open a Spotify or TIDAL link (pasted, passed on the command line or
     /// handed over by a second instance).
+    /// A message from a second instance: a command, an activation token, or a link.
+    fn ipc_message(&mut self, text: &str) {
+        match text {
+            "focus" | "show" => self.show_window(),
+            "play-pause" => self.toggle_play(),
+            "next" => self.advance(false),
+            "previous" => self.previous(),
+            "quit" => self.quit(),
+            _ => {
+                if let Some(token) = text.strip_prefix("activate ") {
+                    #[cfg(target_os = "linux")]
+                    if crate::activation::valid_token(token) {
+                        self.activation_token = Some(token.to_string());
+                    }
+                    let _ = token;
+                    return;
+                }
+                self.open_external(text);
+            }
+        }
+    }
+
+    /// End the app (after saving where the song was).
+    fn quit(&mut self) {
+        self.quitting = true;
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Bring the open window to the front with a token from the compositor (Wayland).
+    fn activate_window(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let (Some(surface), Some(token)) = (self.surface, self.activation_token.take()) {
+            // SAFETY: `surface` is set while the window is open and cleared before it closes
+            if let Err(e) = unsafe { crate::activation::activate(surface, &token) } {
+                log::debug!("could not activate the window: {e}");
+            }
+        }
+    }
+
     fn open_external(&mut self, text: &str) {
         self.show_window();
         let Some(link) = link::parse(text) else { return };
@@ -2029,12 +2086,8 @@ impl App {
                         self.hide_window();
                     }
                 }
-                SysEvent::Quit => {
-                    self.quitting = true;
-                    if let Some(ctx) = &self.egui_ctx {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                }
+                SysEvent::Quit => self.quit(),
+                SysEvent::NoTray => self.no_tray = true,
             }
         }
 
@@ -2065,6 +2118,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.activate_window();
             }
             None => self.window_wanted = true,
         }
@@ -2098,6 +2152,12 @@ impl App {
             if KEEP_HIDDEN_WINDOW {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
+            if self.no_tray && !self.cfg.no_tray_noted {
+                // no icon to come back through: say once how to get the window back
+                self.cfg.no_tray_noted = true;
+                self.touch();
+                notify("Oxytide keeps playing", "There is no tray icon on this desktop. Start Oxytide again to open its window; the media controls work as before.");
+            }
             self.hide_window();
         } else {
             self.quitting = true;
@@ -2110,6 +2170,12 @@ impl App {
         self.egui_ctx = Some(cc.egui_ctx.clone());
         crate::wake::set_window(Some(cc.egui_ctx.clone()));
         self.system.set_window(cc);
+        #[cfg(target_os = "linux")]
+        {
+            self.surface = crate::activation::Surface::of(cc, cc);
+            // a window opened for a second instance comes to the front with its token
+            self.activate_window();
+        }
         self.window_wanted = false;
         self.window_hidden = false;
         self.closing_to_tray = false;
@@ -2118,6 +2184,10 @@ impl App {
 
     /// The window is gone: drop everything that belonged to it.
     pub fn detach(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.surface = None;
+        }
         if !self.closing_to_tray {
             // closed in a way the app did not see coming: that ends it
             self.quitting = true;
@@ -2170,7 +2240,10 @@ impl App {
         self.handle_downloads();
         self.refresh_preload();
         while let Ok(text) = self.link_rx.try_recv() {
-            self.open_external(&text);
+            self.ipc_message(&text);
+        }
+        if crate::wake::quit_requested() && !self.quitting {
+            self.quit();
         }
         self.maybe_save();
     }
@@ -5917,6 +5990,24 @@ struct TrackCtx<'a> {
 }
 
 /// The right-click menu of a track (list rows and the player).
+/// A desktop notification (Linux: `notify-send`, its arguments one by one).
+fn notify(title: &str, body: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let (title, body) = (title.to_string(), body.to_string());
+        let _ = std::thread::Builder::new().name("oxytide-notify".into()).spawn(move || {
+            let _ = std::process::Command::new("notify-send")
+                .args(["--app-name=Oxytide", "--icon=oxytide", "--", &title, &body])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (title, body);
+}
+
 /// Today's year and month (UTC), without a date library.
 fn today() -> (i32, u32) {
     let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
