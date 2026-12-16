@@ -166,18 +166,27 @@ impl EqSettings {
         self
     }
 
-    /// Back to the default band layout and flat response.
-    pub fn reset_layout(&mut self) {
-        self.bands = std::array::from_fn(Band::default_for);
+    /// The default band layout with these gains, and no preamp (what a built-in preset sets).
+    pub fn apply_gains(&mut self, gains: &[f32; NUM_BANDS]) {
+        self.bands = layout_with(gains);
         self.preamp_db = 0.0;
     }
 
-    pub fn apply_gains(&mut self, gains: &[f32; NUM_BANDS]) {
-        self.bands = std::array::from_fn(Band::default_for);
-        for (band, gain) in self.bands.iter_mut().zip(gains) {
-            band.gain_db = *gain;
+    /// The preset these settings are, if they are one: a saved one, else a built-in one. It is
+    /// worked out from the bands themselves, so it is right after a restart too (and becomes
+    /// "none" as soon as a band is moved).
+    pub fn preset_name(&self) -> Option<&str> {
+        if let Some(saved) = self
+            .user_presets
+            .iter()
+            .find(|p| same_bands(&p.bands, &self.bands) && (p.preamp_db - self.preamp_db).abs() < 0.01)
+        {
+            return Some(&saved.name);
         }
-        self.preamp_db = 0.0;
+        if self.preamp_db.abs() >= 0.01 {
+            return None;
+        }
+        presets().iter().find(|p| same_bands(&layout_with(&p.gains), &self.bands)).map(|p| p.name)
     }
 
     /// Combined response sampled at `points` log-spaced frequencies (20 Hz–20 kHz).
@@ -229,6 +238,22 @@ impl EqSettings {
         }
         (self.preamp_db + self.auto_gain_db(sample_rate)).clamp(-36.0, MAX_PREAMP_DB)
     }
+}
+
+/// The default band layout with these gains (what a built-in preset sets).
+fn layout_with(gains: &[f32; NUM_BANDS]) -> [Band; NUM_BANDS] {
+    std::array::from_fn(|i| Band { gain_db: gains[i], ..Band::default_for(i) })
+}
+
+/// The same bands, give or take what a number loses on its way to the settings file and back.
+fn same_bands(a: &[Band; NUM_BANDS], b: &[Band; NUM_BANDS]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        x.enabled == y.enabled
+            && x.kind == y.kind
+            && (x.freq - y.freq).abs() < 0.01
+            && (x.gain_db - y.gain_db).abs() < 0.01
+            && (x.q - y.q).abs() < 0.001
+    })
 }
 
 /// Frequency of sample `i` out of `points` on the log axis used by [`EqSettings::curve`].
@@ -468,7 +493,7 @@ impl EqShared {
             sample_rate: AtomicU32::new(48_000),
             peak: AtomicU32::new(0),
             reduction: AtomicU32::new(0),
-            spectrum: Mutex::new([0.0; SPEC_BINS]),
+            spectrum: Mutex::new([-100.0; SPEC_BINS]),
         })
     }
 
@@ -817,6 +842,26 @@ fn db_to_lin(db: f32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_preset_name_survives_a_restart() {
+        let mut eq = EqSettings::default();
+        assert_eq!(eq.preset_name(), Some("Flat"));
+        let bass = presets().iter().find(|p| p.name == "Bass Boost").unwrap();
+        eq.apply_gains(&bass.gains);
+        // saved and read again, as at a restart
+        let back: EqSettings = serde_json::from_str(&serde_json::to_string(&eq).unwrap()).unwrap();
+        assert_eq!(back.clamped().preset_name(), Some("Bass Boost"));
+        // a band moved: no preset any more
+        eq.bands[3].gain_db += 1.0;
+        assert_eq!(eq.preset_name(), None);
+        // a saved preset is found by its bands and preamp
+        eq.preamp_db = -2.0;
+        eq.user_presets.push(UserPreset { name: "Mine".into(), preamp_db: -2.0, bands: eq.bands });
+        assert_eq!(eq.preset_name(), Some("Mine"));
+        eq.preamp_db = 0.0;
+        assert_eq!(eq.preset_name(), None);
+    }
 
     #[test]
     fn peak_band_hits_its_gain_at_centre() {

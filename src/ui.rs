@@ -936,33 +936,33 @@ pub fn glass_input(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, wid
     resp
 }
 
-/// A check box in the glass look: a rounded square that fills with the accent when checked.
-/// Returns a response that is `changed()` when it was clicked.
-pub fn checkbox(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
-    let text_w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(14.5), TEXT).size().x;
-    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(30.0 + text_w + 6.0, 30.0), Sense::click());
-    if ui.is_enabled() {
+/// An on/off switch: a capsule whose knob slides to the right when on.
+pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(42.0, 24.0), Sense::click());
+    let enabled = ui.is_enabled();
+    if enabled {
         pointer_on_hover(&resp);
     }
     if resp.clicked() {
-        *value = !*value;
+        *on = !*on;
         resp.mark_changed();
     }
-    let hovered = resp.hovered();
-    let boxr = Rect::from_center_size(egui::pos2(rect.left() + 11.0, rect.center().y), egui::vec2(20.0, 20.0));
-    let p = ui.painter();
-    let radius = CornerRadius::same(7);
-    if *value {
-        p.rect_filled(boxr, radius, lerp_color(accent(), Color32::WHITE, if hovered { 0.18 } else { 0.0 }));
-        paint_icon(p, boxr.center(), icons::CHECK, 14.0, BG, bold_family());
-    } else {
-        let base = lerp_color(panel_solid(), Color32::WHITE, if hovered { 0.10 } else { 0.055 });
-        p.rect_filled(boxr, radius, base);
-        let edge = if hovered { with_alpha(accent(), 140) } else { glass_colors(false, false).1 };
-        p.rect_stroke(boxr, radius, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.14);
+    let off = lerp_color(panel_solid(), Color32::WHITE, if resp.hovered() { 0.17 } else { 0.11 });
+    let mut fill = lerp_color(off, accent(), t);
+    let mut knob = lerp_color(TEXT_DIM, Color32::WHITE, 0.35 + 0.65 * t);
+    if !enabled {
+        fill = with_alpha(fill, 110);
+        knob = with_alpha(knob, 140);
     }
-    let ink = if ui.is_enabled() { TEXT } else { TEXT_DIM };
-    p.text(egui::pos2(boxr.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.5), ink);
+    let p = ui.painter();
+    let radius = CornerRadius::same(12);
+    p.rect_filled(rect, radius, fill);
+    if t < 0.99 {
+        p.rect_stroke(rect, radius, Stroke::new(1.0_f32, with_alpha(EDGE, ((1.0 - t) * 255.0) as u8)), egui::StrokeKind::Inside);
+    }
+    let x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
+    p.circle_filled(egui::pos2(x, rect.center().y), 8.5, knob);
     resp
 }
 
