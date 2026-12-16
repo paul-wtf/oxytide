@@ -85,6 +85,8 @@ pub struct Settings {
     pub crossfade_secs: f32,
     /// Make songs about equally loud (TIDAL's `ReplayGain` values).
     pub normalize: bool,
+    /// … by album instead of by song: an album's quiet and loud songs stay as they are.
+    pub normalize_album: bool,
     /// The best quality to stream (less needs less data).
     pub stream_quality: StreamQuality,
     /// The quality downloaded songs are saved in.
@@ -228,6 +230,7 @@ impl Default for Settings {
             transition: TransitionMode::Off,
             crossfade_secs: 6.0,
             normalize: true,
+            normalize_album: false,
             stream_quality: StreamQuality::Lossless,
             download_quality: StreamQuality::Lossless,
             download_dir: String::new(),
@@ -250,6 +253,14 @@ impl Default for Settings {
 impl Settings {
     pub fn transition(&self) -> Transition {
         Transition { mode: self.transition, seconds: self.crossfade_secs }
+    }
+
+    pub fn normalize(&self) -> crate::audio::Normalize {
+        match (self.normalize, self.normalize_album) {
+            (false, _) => crate::audio::Normalize::Off,
+            (true, false) => crate::audio::Normalize::Track,
+            (true, true) => crate::audio::Normalize::Album,
+        }
     }
 
     /// The scrobbling accounts that are connected.

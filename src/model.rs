@@ -316,6 +316,9 @@ pub struct StreamInfo {
     /// `ReplayGain` of the track (dB) and its peak (1.0 = full scale), for volume normalization.
     pub replay_gain: Option<f32>,
     pub peak: Option<f32>,
+    /// The same for its album.
+    pub album_replay_gain: Option<f32>,
+    pub album_peak: Option<f32>,
 }
 
 /// Turn `https://resources.tidal.com/images/<uuid>/<size>.jpg` from a raw

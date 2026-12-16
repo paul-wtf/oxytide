@@ -1,8 +1,9 @@
 //! The decoder of one deck: on a thread of its own, it reads the stream, decodes it, turns it into
-//! stereo at the output's rate and feeds it into the deck's ring buffer, about a second ahead of
-//! what is heard. When the ring is full it waits; the output callback never waits for it.
+//! stereo at the rate the engine picked for it and feeds it into the deck's ring buffer, about a
+//! second ahead of what is heard. When the ring is full it waits; the output callback never waits
+//! for it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -87,9 +88,10 @@ pub struct Ready {
     pub duration: f64,
     /// Where in the track the first frame of the ring is.
     pub start: f64,
-    /// The stream's own sample rate and channels.
+    /// The stream's own sample rate, channels and bits per sample (lossless only).
     pub rate: u32,
     pub channels: u16,
+    pub bits: Option<u32>,
 }
 
 /// Shared between a deck's decoder thread and the engine.
@@ -127,8 +129,9 @@ pub struct Feed {
 
 impl Feed {
     /// Decode `source` from `start_at` seconds into `ring` at `out_rate`. `known_duration` is the
-    /// track length TIDAL gives, for streams that do not say.
-    pub fn start(source: Source, codec: Option<String>, start_at: f64, known_duration: f64, out_rate: u32, ring: rtrb::Producer<f32>) -> Self {
+    /// track length TIDAL gives, for streams that do not say. An `out_rate` of 0 is decided by the
+    /// engine once the stream's own rate is known (see `Status::ready`): the decoder waits for it.
+    pub fn start(source: Source, codec: Option<String>, start_at: f64, known_duration: f64, out_rate: Arc<AtomicU32>, ring: rtrb::Producer<f32>) -> Self {
         let status = Arc::new(Status::default());
         let stop = Arc::new(AtomicBool::new(false));
         let stopper = Arc::new(Mutex::new(None));
@@ -178,7 +181,7 @@ struct Job {
     stop: Arc<AtomicBool>,
     stopper: Arc<Mutex<Option<Stopper>>>,
     ring: rtrb::Producer<f32>,
-    out_rate: u32,
+    out_rate: Arc<AtomicU32>,
 }
 
 /// The decoder's view of a deck's position: decoded frames are dropped until `skip` is 0.
@@ -288,10 +291,22 @@ impl Job {
         }
         log::debug!("decoder ready after {:?} (at {start:.2} s)", began.elapsed());
         let channels = params.channels.map_or(2, |c| u16::try_from(c.count()).unwrap_or(2));
-        let _ = status.ready.set(Ready { duration, start: start.max(0.0), rate, channels });
+        let bits = params.bits_per_sample.filter(|b| (1..=64).contains(b));
+        let _ = status.ready.set(Ready { duration, start: start.max(0.0), rate, channels, bits });
         crate::wake::wake();
 
-        let mut out = Output::new(rate, self.out_rate)?;
+        // the engine picks the rate to write at, now that it knows the stream's
+        let out_rate = loop {
+            let r = self.out_rate.load(Ordering::Acquire);
+            if r > 0 {
+                break r;
+            }
+            if self.stopped() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let mut out = Output::new(rate, out_rate)?;
         let mut samples: Option<SampleBuffer<f32>> = None;
         let mut stereo: Vec<f32> = Vec::new();
         loop {
@@ -455,7 +470,7 @@ fn write(ring: &mut rtrb::Producer<f32>, mut samples: &[f32], stop: &AtomicBool)
 #[cfg(test)]
 pub fn decode_some(source: Source, codec: Option<String>, start_at: f64, out_rate: u32, frames: usize) -> Result<(Ready, Vec<f32>)> {
     let (producer, mut consumer) = rtrb::RingBuffer::new(out_rate as usize * 2);
-    let feed = Feed::start(source, codec, start_at, 0.0, out_rate, producer);
+    let feed = Feed::start(source, codec, start_at, 0.0, Arc::new(AtomicU32::new(out_rate)), producer);
     let mut out = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while out.len() < frames * 2 && std::time::Instant::now() < deadline {

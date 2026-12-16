@@ -737,7 +737,10 @@ impl Limiter {
         self.gain = if boxed < self.gain {
             boxed
         } else {
-            self.gain + (boxed - self.gain) * self.release
+            let next = self.gain + (boxed - self.gain) * self.release;
+            // near the end the step is too small for an f32 to take: it would stay a hair below
+            // (about -0.001 dB) for good
+            if next <= self.gain { boxed } else { next }
         };
 
         let d = self.delay.len() / self.channels;
@@ -765,6 +768,8 @@ pub struct EqChain {
     preamp: f64,
     preamp_step: f64,
     ramp_left: u32,
+    /// Where the ramp goes: it ends exactly there.
+    goal: Target,
     limiter_active: bool,
     limiter: Limiter,
     analyzer: Analyzer,
@@ -789,6 +794,7 @@ impl EqChain {
             preamp: target.preamp,
             preamp_step: 0.0,
             ramp_left: 0,
+            goal: target,
             limiter_active: target.enabled,
             limiter: Limiter::new(rate, 2),
             analyzer: Analyzer::new(rate),
@@ -816,6 +822,7 @@ impl EqChain {
         self.preamp_step = (target.preamp - self.preamp) / RAMP_FRAMES;
         self.ramp_left = RAMP_FRAMES as u32;
         self.limiter_active = target.enabled;
+        self.goal = target;
     }
 
     /// Process one stereo frame in place.
@@ -842,6 +849,16 @@ impl EqChain {
                 x = filter.process(x);
             }
             *sample = x as f32;
+        }
+        // the steps add up to a hair off the target: the ramp ends exactly on it, so a switched
+        // off equalizer leaves samples bit for bit as they are
+        if ramping && self.ramp_left == 0 {
+            self.preamp = self.goal.preamp;
+            for channel in &mut self.filters {
+                for (filter, coeffs) in channel.iter_mut().zip(self.goal.coeffs) {
+                    filter.c = coeffs;
+                }
+            }
         }
 
         frame[0] *= self.sides[0];
@@ -874,6 +891,40 @@ fn db_to_lin(db: f32) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_switched_off_equalizer_leaves_samples_bit_for_bit() {
+        let mut eq = EqSettings::default();
+        eq.apply_gains(&[6.0, 4.0, 2.0, 0.0, -2.0, -1.0, 1.0, 3.0, 4.5, 5.5]);
+        eq.enabled = true;
+        let shared = EqShared::new(eq.clone());
+        let mut chain = EqChain::new(shared.clone(), 48_000);
+        let signal = |i: usize| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0;
+        // loud with the boost: the limiter works
+        for i in 0..48_000 {
+            let mut frame = [signal(i), signal(i + 1)];
+            chain.process(&mut frame);
+        }
+        eq.enabled = false;
+        shared.update(&eq);
+        // the ramp, and the limiter's release
+        for i in 0..96_000 {
+            let mut frame = [signal(i), signal(i + 1)];
+            chain.process(&mut frame);
+        }
+        let input: Vec<[f32; 2]> = (0..4_800).map(|i| [signal(i), signal(i + 3)]).collect();
+        let output: Vec<[f32; 2]> = input
+            .iter()
+            .map(|f| {
+                let mut f = *f;
+                chain.process(&mut f);
+                f
+            })
+            .collect();
+        // a few milliseconds later (the limiter looks ahead), the same bits
+        let delay = (0..512).find(|d| output[*d..].iter().zip(&input).all(|(o, i)| o[0].to_bits() == i[0].to_bits() && o[1].to_bits() == i[1].to_bits()));
+        assert!(delay.is_some(), "the output differs from the input");
+    }
+
     use super::*;
 
     #[test]

@@ -1247,6 +1247,8 @@ impl TidalClient {
                 .map(|v| v as u32),
             replay_gain: value.get("trackReplayGain").and_then(Value::as_f64).map(|v| v as f32),
             peak: value.get("trackPeakAmplitude").and_then(Value::as_f64).map(|v| v as f32),
+            album_replay_gain: value.get("albumReplayGain").and_then(Value::as_f64).map(|v| v as f32),
+            album_peak: value.get("albumPeakAmplitude").and_then(Value::as_f64).map(|v| v as f32),
         })
     }
 }

@@ -211,6 +211,18 @@ struct OpenPlaylist {
     loading: bool,
 }
 
+/// The song that plays as it comes in, and how it goes out to the sound server.
+#[derive(Clone, Debug)]
+struct Signal {
+    codec: Option<String>,
+    rate: u32,
+    channels: u16,
+    bits: Option<u32>,
+    loudness: Option<crate::audio::Loudness>,
+    out_rate: u32,
+    out_format: String,
+}
+
 pub struct App {
     cfg: Settings,
     net: Net,
@@ -225,6 +237,8 @@ pub struct App {
     scrobbler: crate::scrobble::Scrobbler,
     /// The playing stream's sample rate and channels.
     now_format: (u32, u16),
+    /// What the current song is and how it goes out (Settings › Playback › Signal path).
+    now_signal: Option<Signal>,
     /// The Winamp look, while it is shown.
     winamp: Option<Box<winamp_view::WinampView>>,
     /// A skin file picked in the file dialog.
@@ -459,7 +473,7 @@ impl App {
         let net = Net::spawn(cfg.country_code.clone(), tokens)?;
         net.send(Cmd::SetQuality(cfg.stream_quality.api().to_string()));
         let eq_shared = EqShared::new(cfg.eq.clone());
-        let audio = Audio::spawn(cfg.volume, cfg.output_device.clone(), eq_shared.clone(), cfg.transition(), cfg.normalize);
+        let audio = Audio::spawn(cfg.volume, cfg.output_device.clone(), eq_shared.clone(), cfg.transition(), cfg.normalize());
         let discord = Discord::spawn(cfg.discord);
         discord.send(DiscordCmd::KeepWhenPaused(cfg.discord_when_paused));
         discord.send(DiscordCmd::SetFormat(cfg.discord_format.clone()));
@@ -490,6 +504,7 @@ impl App {
             discord_focus: 1,
             scrobbler,
             now_format: (0, 2),
+            now_signal: None,
             winamp: None,
             winamp_pick: None,
             winamp_unsize: None,
@@ -981,8 +996,13 @@ impl App {
                     fade,
                     playing: engine_playing,
                     start,
+                    codec,
                     rate,
                     channels,
+                    bits,
+                    loudness,
+                    out_rate,
+                    out_format,
                 } => {
                     // a start the user has already skipped past is stale
                     if auto && self.loading.is_some() || !auto && self.loading != Some(track.id) {
@@ -1016,6 +1036,7 @@ impl App {
                     self.position_at = Instant::now();
                     self.now_quality = quality;
                     self.now_format = (rate, channels);
+                    self.now_signal = Some(Signal { codec, rate, channels, bits, loudness, out_rate, out_format });
                     // what the engine really does, not what was meant when the load was sent: a
                     // click on play/pause in between must not leave the button the wrong way round
                     self.playing = engine_playing;
@@ -6706,6 +6727,15 @@ mod debug_shot {
                     self.downloads.keep(crate::download::store::Collection { kind: kind.into(), id: open.uuid.clone(), title: open.title.clone(), cover: open.cover.clone(), tracks: open.tracks.clone() });
                     let loading: Vec<(u64, f32)> = open.tracks.iter().skip(5).take(2).zip([0.62, 0.18]).map(|(t, f)| (t.id, f)).collect();
                     self.downloads.demo(&[], &loading);
+                }
+            }
+            // `OXYTIDE_SHOT_REALPLAY` with `OXYTIDE_DEMO_STREAM`: really play the open playlist
+            if crate::demo::enabled() && std::env::var_os("OXYTIDE_SHOT_REALPLAY").is_some() && !self.shot.started_play && started.elapsed() > Duration::from_secs(2) {
+                if let Some(open) = self.open_playlist.as_ref().filter(|o| !o.tracks.is_empty()) {
+                    self.shot.started_play = true;
+                    self.playing_from = Some(open.uuid.clone());
+                    self.queue = open.tracks.clone();
+                    self.queue_jump(0);
                 }
             }
             if crate::demo::enabled() && self.shot.play && !self.shot.started_play && started.elapsed() > Duration::from_secs(3) {

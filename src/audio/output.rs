@@ -269,6 +269,8 @@ impl Mixer {
 pub struct Output {
     _stream: cpal::Stream,
     pub rate: u32,
+    /// How the device takes its samples.
+    pub format: cpal::SampleFormat,
     pub cmds: rtrb::Producer<MixCmd>,
     pub events: rtrb::Consumer<MixEv>,
     pub volume: Arc<AtomicU32>,
@@ -279,8 +281,10 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn open(device: &cpal::Device, volume: f32, eq: &Arc<EqShared>) -> Result<Self> {
-        let supported = device.default_output_config().context("asking the device for its format")?;
+    /// Open `device` at `rate` if it takes that rate, else at its own default.
+    pub fn open(device: &cpal::Device, rate: Option<u32>, volume: f32, eq: &Arc<EqShared>) -> Result<Self> {
+        let default = device.default_output_config().context("asking the device for its format")?;
+        let supported = rate.and_then(|r| at_rate(device, &default, r)).unwrap_or(default);
         let config = supported.config();
         // CPAL's ALSA backend doubles the period for its buffer. The default 512-frame
         // period can leave no headroom at a PipeWire quantum of 1024, stalling playback.
@@ -330,7 +334,7 @@ impl Output {
         }?;
         stream.play().context("starting the output stream")?;
         log::info!("audio output opened: {config:?}, {format}");
-        Ok(Self { _stream: stream, rate, cmds: cmd_tx, events: ev_rx, volume, gate, broken })
+        Ok(Self { _stream: stream, rate, format, cmds: cmd_tx, events: ev_rx, volume, gate, broken })
     }
 
     pub fn send(&mut self, cmd: MixCmd) {
@@ -388,6 +392,28 @@ where
         .context("opening the output stream")
 }
 
+/// Sample formats the mixer can write.
+const FORMATS: [cpal::SampleFormat; 4] = [cpal::SampleFormat::F32, cpal::SampleFormat::I32, cpal::SampleFormat::I16, cpal::SampleFormat::U16];
+
+/// The device's configuration at `rate`: its default sample format and channels if they go with
+/// that rate, else the first that does.
+fn at_rate(device: &cpal::Device, default: &cpal::SupportedStreamConfig, rate: u32) -> Option<cpal::SupportedStreamConfig> {
+    if default.sample_rate() == rate {
+        return Some(default.clone());
+    }
+    let fits: Vec<cpal::SupportedStreamConfigRange> = device
+        .supported_output_configs()
+        .ok()?
+        .filter(|c| c.min_sample_rate() <= rate && rate <= c.max_sample_rate() && FORMATS.contains(&c.sample_format()))
+        .collect();
+    let same = |c: &&cpal::SupportedStreamConfigRange| c.channels() == default.channels();
+    fits.iter()
+        .find(|c| same(c) && c.sample_format() == default.sample_format())
+        .or_else(|| fits.iter().find(same))
+        .or_else(|| fits.first())
+        .map(|c| c.with_sample_rate(rate))
+}
+
 /// The device to open for a setting: `cpal:<name>` is a device cpal lists by that name; anything
 /// else (a PipeWire/PulseAudio sink, or empty for the default) opens the default device, which is
 /// then moved to the sink (see `route`).
@@ -432,7 +458,7 @@ fn the_period_holds_about_50_ms() {
 #[test]
 #[ignore = "requires a running audio server"]
 fn output_keeps_consuming_frames() {
-    let mut output = Output::open(&device("").unwrap(), 1.0, &EqShared::new(crate::eq::EqSettings::default())).unwrap();
+    let mut output = Output::open(&device("").unwrap(), None, 1.0, &EqShared::new(crate::eq::EqSettings::default())).unwrap();
     let rate = output.rate;
     let (mut tx, rx) = rtrb::RingBuffer::new(rate as usize * 8);
     while tx.push(0.0).is_ok() {}

@@ -407,9 +407,13 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                 }
             }
             // a local test stream (`OXYTIDE_DEMO_STREAM=http://127.0.0.1:…/file.flac`), to try
-            // playback without an account
+            // playback without an account; several (separated by spaces) take turns
             Cmd::ResolveTrack { track_id, preload } => {
-                if let Ok(url) = std::env::var("OXYTIDE_DEMO_STREAM") {
+                static TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let urls = std::env::var("OXYTIDE_DEMO_STREAM").unwrap_or_default();
+                let urls: Vec<&str> = urls.split_whitespace().collect();
+                let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(url) = urls.get(turn % urls.len().max(1)).map(|u| (*u).to_string()) {
                     log::info!("demo stream for {track_id} (preload {preload})");
                     let info = crate::model::StreamInfo {
                         source: crate::manifest::Source::File(url),
@@ -417,8 +421,7 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                         audio_quality: Some("LOSSLESS".into()),
                         bit_depth: Some(16),
                         sample_rate: Some(44_100),
-                        replay_gain: None,
-                        peak: None,
+                        ..Default::default()
                     };
                     let _ = ev.send(Ev::Stream { track_id, info, preload });
                 }

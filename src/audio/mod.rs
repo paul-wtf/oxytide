@@ -5,12 +5,18 @@
 //! callback (`output`). Playback starts with the first decoded frames instead of the whole file,
 //! the next track is prepared on its own deck while the current one plays, and a seek starts a new
 //! deck at that point. This thread drives all of it from the UI's commands.
+//!
+//! The output runs at the rate the sound server plays at, and at a song's own rate when the server
+//! takes that (see `server`): a song is converted at most once, and not at all where it can be
+//! avoided. Songs that follow without a crossfade at another rate get the output opened again.
 
 mod decode;
 mod output;
+#[cfg(target_os = "linux")]
+mod server;
 mod stream;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,19 +53,39 @@ pub struct Loudness {
     pub gain_db: f32,
     /// The loudest sample (1.0 = full scale); the gain never pushes it past that.
     pub peak: f32,
+    /// The same for the whole album (gain, peak), when TIDAL has it.
+    pub album: Option<(f32, f32)>,
+}
+
+/// Which loudness songs are brought to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Normalize {
+    /// As mastered.
+    Off,
+    /// Every song about equally loud.
+    Track,
+    /// Every album about equally loud; its songs keep their differences.
+    Album,
 }
 
 impl Loudness {
     pub fn from_stream(info: &crate::model::StreamInfo) -> Option<Self> {
+        let peak_of = |p: Option<f32>| p.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(1.0);
         let gain_db = info.replay_gain.filter(|g| g.is_finite())?;
-        let peak = info.peak.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(1.0);
-        Some(Self { gain_db, peak })
+        let album = info.album_replay_gain.filter(|g| g.is_finite()).map(|g| (g, peak_of(info.album_peak)));
+        Some(Self { gain_db, peak: peak_of(info.peak), album })
     }
 
-    /// The factor for the volume: the gain, limited so the peak does not clip.
-    pub fn factor(self) -> f32 {
-        let gain = 10f32.powf(self.gain_db.clamp(-24.0, 12.0) / 20.0);
-        let ceiling = if self.peak > 0.0 { 1.0 / self.peak } else { 1.0 };
+    /// The factor for the volume: the gain, limited so the peak does not clip. By album, a song
+    /// without album data takes its own.
+    pub fn factor(self, normalize: Normalize) -> f32 {
+        let (gain_db, peak) = match normalize {
+            Normalize::Off => return 1.0,
+            Normalize::Track => (self.gain_db, self.peak),
+            Normalize::Album => self.album.unwrap_or((self.gain_db, self.peak)),
+        };
+        let gain = 10f32.powf(gain_db.clamp(-24.0, 12.0) / 20.0);
+        let ceiling = if peak > 0.0 { 1.0 / peak } else { 1.0 };
         gain.min(ceiling).clamp(0.05, 4.0)
     }
 }
@@ -84,8 +110,8 @@ pub enum AudioCmd {
         quality: String,
         loudness: Option<Loudness>,
     },
-    /// Make all songs about equally loud (`ReplayGain`), or play them as mastered.
-    SetNormalize(bool),
+    /// Make songs or albums about equally loud (`ReplayGain`), or play them as mastered.
+    SetNormalize(Normalize),
     ClearPreload,
     /// Silence whatever plays right now (a skip is under way) without closing the device.
     Halt,
@@ -113,9 +139,15 @@ pub enum AudioEv {
         playing: bool,
         /// Where in the song it began (0 unless a song is picked up again).
         start: f64,
-        /// The stream's sample rate and channels.
+        /// The stream: its codec, sample rate, channels, bits per sample (lossless only) and loudness.
+        codec: Option<String>,
         rate: u32,
         channels: u16,
+        bits: Option<u32>,
+        loudness: Option<Loudness>,
+        /// The output: its rate and sample format ("f32", "i16", …).
+        out_rate: u32,
+        out_format: String,
     },
     Progress {
         position: f64,
@@ -136,7 +168,7 @@ pub struct Audio {
 }
 
 impl Audio {
-    pub fn spawn(volume: f32, device: String, eq: Arc<EqShared>, transition: Transition, normalize: bool) -> Self {
+    pub fn spawn(volume: f32, device: String, eq: Arc<EqShared>, transition: Transition, normalize: Normalize) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -194,6 +226,11 @@ struct Deck {
     announce: Option<(bool, f32, bool)>,
     /// Where the deck began in the track, until the decoder says exactly.
     begin: f64,
+    /// The rate its decoder writes at; 0 until the engine picks it (see `Engine::settle`).
+    out_rate: Arc<AtomicU32>,
+    /// Its slot while the mixer does not have it: until its rate is picked, and for a next deck at
+    /// another rate, until the current one has ended.
+    held: Option<Slot>,
 }
 
 impl Deck {
@@ -207,11 +244,57 @@ impl Deck {
     }
 }
 
+/// Ring buffers hold a second of stereo at this rate (two at CD rate, half of one at 192 kHz).
+const RING_RATE: u32 = 96_000;
+
+/// Which rate a song is played at (see `server`).
+#[derive(Default)]
+struct Rates {
+    /// The sound server's clock, and when it was asked (it is asked again after a while).
+    #[cfg(target_os = "linux")]
+    clock: Option<(Option<server::Clock>, Instant)>,
+}
+
+impl Rates {
+    /// The output rate for a song at `rate` on `device`; `None`: the device's own.
+    #[cfg(target_os = "linux")]
+    fn for_song(&mut self, rate: u32, device: &str) -> Option<u32> {
+        // a device of cpal's, without a sound server in between: it keeps its own rate
+        if device.starts_with(CPAL_PREFIX) {
+            return None;
+        }
+        if self.clock.as_ref().is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(30)) {
+            #[allow(unused_mut)]
+            let mut clock = server::clock();
+            // debug builds: `OXYTIDE_CLOCK=48000:44100,96000` stands in for the server's settings
+            #[cfg(debug_assertions)]
+            if let Some((default, allowed)) = std::env::var("OXYTIDE_CLOCK").ok().as_deref().and_then(|v| v.split_once(':')) {
+                if let Ok(default) = default.parse() {
+                    clock = Some(server::Clock { default, allowed: allowed.split(',').filter_map(|r| r.parse().ok()).collect() });
+                }
+            }
+            log::debug!("sound server clock: {clock:?}");
+            self.clock = Some((clock, Instant::now()));
+        }
+        self.clock.as_ref().and_then(|(clock, _)| clock.as_ref()).map(|c| c.rate_for(rate))
+    }
+
+    /// Elsewhere the system mixer converts to its own rate anyway: the device keeps it.
+    #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::unused_self, reason = "only Linux asks its sound server")]
+    fn for_song(&mut self, _rate: u32, _device: &str) -> Option<u32> {
+        None
+    }
+}
+
 struct Engine {
     output: Option<Output>,
+    /// The rate the output was opened for (it may run at another if the device did not take it).
+    asked: Option<u32>,
+    rates: Rates,
     device_name: String,
     volume: f32,
-    normalize: bool,
+    normalize: Normalize,
     eq: Arc<EqShared>,
     transition: Transition,
     cur: Option<Deck>,
@@ -226,9 +309,11 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(volume: f32, device_name: String, eq: Arc<EqShared>, transition: Transition, normalize: bool) -> Self {
+    fn new(volume: f32, device_name: String, eq: Arc<EqShared>, transition: Transition, normalize: Normalize) -> Self {
         Self {
             output: None,
+            asked: None,
+            rates: Rates::default(),
             device_name,
             volume,
             normalize,
@@ -245,23 +330,46 @@ impl Engine {
     }
 
     fn level(&self, loudness: Option<Loudness>) -> f32 {
-        if self.normalize { loudness.map_or(1.0, Loudness::factor) } else { 1.0 }
+        loudness.map_or(1.0, |l| l.factor(self.normalize))
     }
 
-    /// Open the output device on first use.
-    fn ensure_output(&mut self) -> Result<u32> {
+    /// The output, opened for `rate` (the device's own for `None`) on first use.
+    fn ensure_output(&mut self, rate: Option<u32>) -> Result<u32> {
         if let Some(out) = &self.output {
             return Ok(out.rate);
         }
         let device = output::device(&self.device_name)?;
-        let out = Output::open(&device, self.volume, &self.eq)?;
+        let out = Output::open(&device, rate, self.volume, &self.eq)?;
         #[cfg(target_os = "linux")]
         if !self.device_name.is_empty() && !self.device_name.starts_with(CPAL_PREFIX) {
             route(self.device_name.clone(), &out);
         }
-        let rate = out.rate;
+        let opened = out.rate;
         self.output = Some(out);
-        Ok(rate)
+        self.asked = rate;
+        Ok(opened)
+    }
+
+    /// The output for `rate`, opened again if it was opened for another. Only while the mixer
+    /// has nothing that is still to be heard: that goes with the old output.
+    fn output_at(&mut self, rate: Option<u32>) -> Result<u32> {
+        if let (Some(out), Some(rate)) = (&self.output, rate) {
+            if out.rate != rate && self.asked != Some(rate) {
+                log::info!("audio output opened again, for {rate} Hz");
+                self.output = None;
+                self.fading.clear();
+            }
+        }
+        self.ensure_output(rate)
+    }
+
+    /// The rate the output will run at when asked for `rate`: a rate the device did not take
+    /// before gives what it gave then.
+    fn expected(&self, rate: Option<u32>) -> Option<u32> {
+        match &self.output {
+            Some(out) if rate.is_none() || rate == self.asked => Some(out.rate),
+            _ => rate,
+        }
     }
 
     fn send(&mut self, cmd: MixCmd) {
@@ -270,56 +378,43 @@ impl Engine {
         }
     }
 
-    /// A new deck for `source`, beginning `start_at` seconds in; its slot goes to the mixer.
-    fn deck(&mut self, req: Request, start_at: f64) -> Result<(Deck, Slot)> {
-        let rate = self.ensure_output()?;
+    /// A new deck for `req`, beginning `start_at` seconds in, and its slot for the mixer. With
+    /// `rate` it decodes at that rate; without, the engine picks it once the stream is known.
+    fn deck(&mut self, req: Request, start_at: f64, rate: Option<u32>) -> (Deck, Slot) {
         self.next_id += 1;
         let id = self.next_id;
-        // about a second of stereo
-        let (producer, consumer) = rtrb::RingBuffer::new(rate as usize * 2);
-        let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, f64::from(req.track.duration), rate, producer);
+        let ring_rate = self.output.as_ref().map_or(0, |o| o.rate).max(RING_RATE);
+        let (producer, consumer) = rtrb::RingBuffer::new(ring_rate as usize * 2);
+        let out_rate = Arc::new(AtomicU32::new(rate.unwrap_or(0)));
+        let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, f64::from(req.track.duration), out_rate.clone(), producer);
         let played = Arc::new(AtomicU64::new(0));
         let slot = Slot::new(id, consumer, played.clone(), feed.status.clone(), self.level(req.loudness));
-        let deck = Deck { id, req, feed, played, announce: None, begin: start_at };
-        Ok((deck, slot))
+        let deck = Deck { id, req, feed, played, announce: None, begin: start_at, out_rate, held: None };
+        (deck, slot)
     }
 
-    fn load(&mut self, req: Request, play: bool, start_at: f64, ev: &Events) {
+    /// Play `req` (it starts once its stream is known, see `settle`).
+    fn load(&mut self, req: Request, play: bool, start_at: f64) {
         self.clear();
-        match self.deck(req, start_at.max(0.0)) {
-            Ok((mut deck, slot)) => {
-                deck.announce = Some((false, 0.0, play));
-                self.paused = !play;
-                self.send(MixCmd::Pause(!play));
-                self.send(MixCmd::Start(slot));
-                self.cur = Some(deck);
-            }
-            Err(e) => {
-                let e = crate::http::describe(&e);
-                log::warn!("playback failed: {e}");
-                ev.send(AudioEv::Error(format!("Playback failed: {e}")));
-            }
-        }
+        let (mut deck, slot) = self.deck(req, start_at.max(0.0), None);
+        deck.announce = Some((false, 0.0, play));
+        deck.held = Some(slot);
+        self.paused = !play;
+        self.cur = Some(deck);
     }
 
-    fn preload(&mut self, req: Request, ev: &Events) {
-        let track_id = req.track.id;
+    fn preload(&mut self, req: Request) {
         self.unqueue();
-        match self.deck(req, 0.0) {
-            Ok((deck, slot)) => {
-                self.send(MixCmd::Queue(slot));
-                self.next = Some(deck);
-            }
-            Err(e) => {
-                log::warn!("preload failed: {}", crate::http::describe(&e));
-                ev.send(AudioEv::PreloadFailed { track_id });
-            }
-        }
+        let (mut deck, slot) = self.deck(req, 0.0, None);
+        deck.held = Some(slot);
+        self.next = Some(deck);
     }
 
     fn unqueue(&mut self) {
-        if self.next.take().is_some() {
-            self.send(MixCmd::Unqueue);
+        if let Some(next) = self.next.take() {
+            if next.held.is_none() {
+                self.send(MixCmd::Unqueue);
+            }
         }
         self.planned = false;
     }
@@ -336,6 +431,7 @@ impl Engine {
     fn release_output(&mut self) {
         self.clear();
         self.output = None;
+        self.asked = None;
         self.eq.clear_meters();
     }
 
@@ -343,24 +439,90 @@ impl Engine {
         let Some(cur) = self.cur.take() else { return };
         let playing = !self.paused;
         let started = cur.announce.is_none();
-        match self.deck(cur.req.clone(), pos.max(0.0)) {
-            Ok((mut deck, slot)) => {
-                // a seek before the track was announced still announces it
-                deck.announce = cur.announce;
-                if !started {
-                    deck.announce.get_or_insert((false, 0.0, playing));
-                }
-                self.send(MixCmd::Start(slot));
-                self.fading.clear();
-                self.cur = Some(deck);
-                self.planned = false;
-                ev.send(AudioEv::Progress { position: pos, duration: cur.duration() });
-            }
-            Err(e) => {
-                log::warn!("seek failed: {}", crate::http::describe(&e));
-                self.cur = Some(cur);
-            }
+        // a deck the mixer has keeps the output's rate; one still waiting gets its rate like any
+        let rate = if cur.held.is_none() { self.output.as_ref().map(|o| o.rate) } else { None };
+        let (mut deck, slot) = self.deck(cur.req.clone(), pos.max(0.0), rate);
+        // a seek before the track was announced still announces it
+        deck.announce = cur.announce;
+        if !started {
+            deck.announce.get_or_insert((false, 0.0, playing));
         }
+        if rate.is_some() {
+            self.send(MixCmd::Start(slot));
+        } else {
+            deck.held = Some(slot);
+        }
+        self.fading.clear();
+        self.cur = Some(deck);
+        self.planned = false;
+        ev.send(AudioEv::Progress { position: pos, duration: cur.duration() });
+    }
+
+    /// Decks whose stream has become known get their rate: the current one, waiting to start,
+    /// starts (on an output opened again for its rate if need be); the next one goes to the mixer,
+    /// or waits for the current one to end if it plays at another rate.
+    fn settle(&mut self, ev: &Events) {
+        self.start_current(ev);
+        self.queue_next();
+    }
+
+    fn start_current(&mut self, ev: &Events) {
+        let Some((ready, decided)) = self.cur.as_ref().filter(|c| c.held.is_some()).and_then(|c| Some((c.feed.status.ready()?, c.out_rate.load(Ordering::Acquire)))) else {
+            return;
+        };
+        let want = if decided > 0 { Some(decided) } else { self.rates.for_song(ready.rate, &self.device_name) };
+        let rate = match self.output_at(want) {
+            Ok(rate) => rate,
+            Err(e) => {
+                let e = crate::http::describe(&e);
+                log::warn!("playback failed: {e}");
+                self.cur = None;
+                ev.send(AudioEv::Error(format!("Playback failed: {e}")));
+                return;
+            }
+        };
+        let paused = self.paused;
+        if decided > 0 && decided != rate {
+            // decoded for a rate the device did not take: again from where it began, at its rate
+            let Some(old) = self.cur.take() else { return };
+            let (mut deck, slot) = self.deck(old.req.clone(), old.begin, Some(rate));
+            deck.announce = old.announce;
+            self.cur = Some(deck);
+            self.send(MixCmd::Pause(paused));
+            self.send(MixCmd::Start(slot));
+            return;
+        }
+        let Some(slot) = self.cur.as_mut().and_then(|c| {
+            c.out_rate.store(rate, Ordering::Release);
+            c.held.take()
+        }) else {
+            return;
+        };
+        self.send(MixCmd::Pause(paused));
+        self.send(MixCmd::Start(slot));
+    }
+
+    fn queue_next(&mut self) {
+        // decided against the output the current deck plays on
+        if self.cur.as_ref().is_none_or(|c| c.held.is_some()) {
+            return;
+        }
+        let Some(out_rate) = self.output.as_ref().map(|o| o.rate) else { return };
+        let Some(song_rate) = self.next.as_ref().filter(|n| n.out_rate.load(Ordering::Acquire) == 0).and_then(|n| n.feed.status.ready()).map(|r| r.rate) else {
+            return;
+        };
+        let wanted = self.rates.for_song(song_rate, &self.device_name);
+        let want = self.expected(wanted).unwrap_or(out_rate);
+        // a crossfade mixes both songs, so they share the rate; without one the output is opened
+        // again for the next song once the current one has ended
+        let rate = if self.transition.mode == transition::TransitionMode::Off { want } else { out_rate };
+        let Some(slot) = self.next.as_mut().and_then(|n| {
+            n.out_rate.store(rate, Ordering::Release);
+            if rate == out_rate { n.held.take() } else { None }
+        }) else {
+            return;
+        };
+        self.send(MixCmd::Queue(slot));
     }
 
     /// Called every few milliseconds: decoder news, the mixer's events, transitions, progress.
@@ -401,8 +563,21 @@ impl Engine {
                 }
                 MixEv::Ended { id } => {
                     if self.cur.as_ref().is_some_and(|c| c.id == id) {
-                        self.cur = None;
-                        ev.send(AudioEv::Ended);
+                        match self.next.take() {
+                            // the next song was not given to the mixer (another rate, or not
+                            // known yet): it starts as the current one, see `settle`
+                            Some(mut next) if next.held.is_some() => {
+                                next.announce = Some((true, 0.0, true));
+                                self.paused = false;
+                                self.planned = false;
+                                self.cur = Some(next);
+                            }
+                            next => {
+                                self.next = next;
+                                self.cur = None;
+                                ev.send(AudioEv::Ended);
+                            }
+                        }
                     }
                 }
             }
@@ -413,21 +588,28 @@ impl Engine {
             self.unqueue();
             ev.send(AudioEv::PreloadFailed { track_id: failed });
         }
-        let Some(rate) = self.output.as_ref().map(|o| o.rate) else { return };
+        self.settle(ev);
         let Some(cur) = &mut self.cur else { return };
 
         if let Some(e) = cur.feed.status.failed() {
             let announced = cur.announce.is_none();
+            // the next song, taken over by the engine itself (see `MixEv::Ended`)
+            let followed = matches!(cur.announce, Some((true, ..)));
             self.cur = None;
             self.send(MixCmd::Clear);
             self.next = None;
             ev.send(AudioEv::Error(format!("Playback failed: {e}")));
-            if announced {
-                // it broke off in the middle: the app goes on with the next one
+            if announced || followed {
+                // it broke off in the middle, or the song before has ended: the app goes on
                 ev.send(AudioEv::Ended);
             }
             return;
         }
+        // still waiting for its stream
+        if cur.held.is_some() {
+            return;
+        }
+        let Some((rate, out_format)) = self.output.as_ref().map(|o| (o.rate, o.format.to_string())) else { return };
         if let (Some((auto, fade, playing)), Some(ready)) = (cur.announce, cur.feed.status.ready()) {
             cur.announce = None;
             ev.send(AudioEv::Started {
@@ -438,14 +620,19 @@ impl Engine {
                 fade,
                 playing,
                 start: if auto { 0.0 } else { ready.start },
+                codec: cur.req.codec.clone(),
                 rate: ready.rate,
                 channels: ready.channels,
+                bits: ready.bits,
+                loudness: cur.req.loudness,
+                out_rate: rate,
+                out_format,
             });
         }
 
-        // a crossfade is planned once both ends are known
+        // a crossfade is planned once both ends are known (and the next deck is in the mixer)
         if !self.planned && self.transition.mode != transition::TransitionMode::Off {
-            if let (Some(ready), Some(_)) = (cur.feed.status.ready(), self.next.as_ref()) {
+            if let (Some(ready), Some(_)) = (cur.feed.status.ready(), self.next.as_ref().filter(|n| n.held.is_none())) {
                 let plan = transition::plan(self.transition, ready.duration);
                 if plan.fade > 0.0 {
                     let at = ((plan.start_at - ready.start).max(0.0) * f64::from(rate)) as u64;
@@ -471,7 +658,7 @@ impl Engine {
     }
 }
 
-fn audio_thread(rx: &Receiver<AudioCmd>, ev: &Events, volume: f32, device: String, eq: Arc<EqShared>, transition: Transition, normalize: bool) {
+fn audio_thread(rx: &Receiver<AudioCmd>, ev: &Events, volume: f32, device: String, eq: Arc<EqShared>, transition: Transition, normalize: Normalize) {
     let mut engine = Engine::new(volume, device, eq, transition, normalize);
     loop {
         // tick often while something plays, so transitions and progress are on time
@@ -487,11 +674,20 @@ fn audio_thread(rx: &Receiver<AudioCmd>, ev: &Events, volume: f32, device: Strin
 
 fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
     match cmd {
-        AudioCmd::Load { source, codec, track, play, quality, start_at, loudness } => engine.load(Request { source, codec, track, quality, loudness }, play, start_at, ev),
-        AudioCmd::Preload { source, codec, track, quality, loudness } => engine.preload(Request { source, codec, track, quality, loudness }, ev),
-        AudioCmd::SetNormalize(on) => {
-            engine.normalize = on;
-            let levels: Vec<(u64, f32)> = engine.cur.iter().chain(engine.next.iter()).chain(engine.fading.iter()).map(|d| (d.id, engine.level(d.req.loudness))).collect();
+        AudioCmd::Load { source, codec, track, play, quality, start_at, loudness } => engine.load(Request { source, codec, track, quality, loudness }, play, start_at),
+        AudioCmd::Preload { source, codec, track, quality, loudness } => engine.preload(Request { source, codec, track, quality, loudness }),
+        AudioCmd::SetNormalize(mode) => {
+            engine.normalize = mode;
+            let normalize = engine.normalize;
+            let mut levels = Vec::new();
+            for deck in engine.cur.iter_mut().chain(engine.next.iter_mut()).chain(engine.fading.iter_mut()) {
+                let level = deck.req.loudness.map_or(1.0, |l| l.factor(normalize));
+                // a slot the mixer does not have yet takes it along
+                match &mut deck.held {
+                    Some(slot) => slot.level = level,
+                    None => levels.push((deck.id, level)),
+                }
+            }
             for (id, level) in levels {
                 engine.send(MixCmd::Level { id, level });
             }
@@ -670,16 +866,26 @@ fn list_sinks() -> Vec<OutputDevice> {
 
 #[cfg(test)]
 mod loudness_tests {
-    use super::Loudness;
+    use super::{Loudness, Normalize};
 
     #[test]
     fn the_gain_is_applied_but_never_past_the_peak() {
-        let quiet_down = Loudness { gain_db: -6.0, peak: 1.0 }.factor();
+        let quiet_down = Loudness { gain_db: -6.0, peak: 1.0, album: None }.factor(Normalize::Track);
         assert!((quiet_down - 0.501).abs() < 0.01, "{quiet_down}");
         // +6 dB would clip a song whose peak is already at 0.9: it stops at 1/0.9
-        let boost = Loudness { gain_db: 6.0, peak: 0.9 }.factor();
+        let boost = Loudness { gain_db: 6.0, peak: 0.9, album: None }.factor(Normalize::Track);
         assert!((boost - 1.0 / 0.9).abs() < 0.001, "{boost}");
-        assert!(Loudness { gain_db: 40.0, peak: 0.01 }.factor() <= 4.0);
+        assert!(Loudness { gain_db: 40.0, peak: 0.01, album: None }.factor(Normalize::Track) <= 4.0);
+    }
+
+    #[test]
+    fn by_album_the_album_gain_counts_and_songs_without_one_keep_theirs() {
+        let song = Loudness { gain_db: -9.0, peak: 1.0, album: Some((-6.0, 1.0)) };
+        assert!((song.factor(Normalize::Album) - 0.501).abs() < 0.01);
+        assert!((song.factor(Normalize::Track) - 0.355).abs() < 0.01);
+        assert!((song.factor(Normalize::Off) - 1.0).abs() < f32::EPSILON);
+        let alone = Loudness { album: None, ..song };
+        assert!((alone.factor(Normalize::Album) - alone.factor(Normalize::Track)).abs() < f32::EPSILON);
     }
 }
 
@@ -690,6 +896,6 @@ fn startup_leaves_audio_devices_alone() {
     // An immediate shutdown runs startup synchronously without a timer or a sound server.
     drop(tx);
     let transition = Transition { mode: transition::TransitionMode::Off, seconds: 0.0 };
-    audio_thread(&rx, &Events(events), 1.0, String::new(), EqShared::new(crate::eq::EqSettings::default()), transition, false);
+    audio_thread(&rx, &Events(events), 1.0, String::new(), EqShared::new(crate::eq::EqSettings::default()), transition, Normalize::Off);
     assert!(received.try_iter().next().is_none());
 }

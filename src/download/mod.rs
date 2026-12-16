@@ -467,7 +467,7 @@ impl Downloads {
         self.user_id.get_or_insert(1);
         self.state.verified_at = now();
         for t in saved {
-            let meta = Meta { track: t.clone(), user_id: 1, quality: "LOSSLESS".into(), codec: None, bit_depth: None, sample_rate: None, replay_gain: None, peak: None, len: 40 << 20, sha256: String::new(), segments: None, saved_at: 0 };
+            let meta = Meta { track: t.clone(), user_id: 1, quality: "LOSSLESS".into(), codec: None, bit_depth: None, sample_rate: None, replay_gain: None, peak: None, album_replay_gain: None, album_peak: None, len: 40 << 20, sha256: String::new(), segments: None, saved_at: 0 };
             self.metas.insert(t.id, meta);
         }
         for (id, f) in loading {
@@ -492,6 +492,8 @@ impl Downloads {
             sample_rate: meta.sample_rate,
             replay_gain: meta.replay_gain,
             peak: meta.peak,
+            album_replay_gain: meta.album_replay_gain,
+            album_peak: meta.album_peak,
         })
     }
 
@@ -676,6 +678,8 @@ fn finish(writer: Writer, job: &Job, segments: Option<Segments>) -> Result<Meta,
         sample_rate: job.info.sample_rate,
         replay_gain: job.info.replay_gain,
         peak: job.info.peak,
+        album_replay_gain: job.info.album_replay_gain,
+        album_peak: job.info.album_peak,
         len,
         sha256,
         segments,

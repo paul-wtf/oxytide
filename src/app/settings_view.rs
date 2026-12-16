@@ -168,12 +168,29 @@ impl App {
             if switch_row(ui, &mut v, "Normalize volume",
                 "Songs play at about the same loudness (from TIDAL's loudness data), so a quiet one does not have to be turned up and the next loud one does not startle.") {
                 self.cfg.normalize = v;
-                self.audio.send(AudioCmd::SetNormalize(v));
+                self.audio.send(AudioCmd::SetNormalize(self.cfg.normalize()));
                 self.touch();
+            }
+            if self.cfg.normalize {
+                divider(ui);
+                let help = if self.cfg.normalize_album {
+                    "Albums play at about the same loudness; within one, a quiet song stays quiet, as on the record. Songs without album data are evened out on their own."
+                } else {
+                    "Every song plays at about the same loudness, also within an album."
+                };
+                let chosen = usize::from(self.cfg.normalize_album);
+                let picked = row_below(ui, "Even out", help, |ui| ui::segmented(ui, egui::Id::new("normalize_by"), &["Each song", "Each album"], chosen));
+                if let Some(i) = picked.filter(|i| *i != chosen) {
+                    self.cfg.normalize_album = i == 1;
+                    self.audio.send(AudioCmd::SetNormalize(self.cfg.normalize()));
+                    self.touch();
+                }
             }
             divider(ui);
             self.output_device_row(ui);
         });
+
+        section(ui, "Signal path", |ui| self.signal_path(ui));
 
         section(ui, "Between songs", |ui| {
             let before = (self.cfg.transition, self.cfg.crossfade_secs);
@@ -199,6 +216,78 @@ impl App {
                 self.touch();
             }
         });
+    }
+
+    /// What happens to the song that plays on its way to the sound server.
+    fn signal_path(&self, ui: &mut Ui) {
+        let Some(signal) = &self.now_signal else {
+            note(ui, "Play a song to see what reaches the sound server, and whether Oxytide changes it.");
+            return;
+        };
+        let codec = match signal.codec.as_deref() {
+            Some(c) if c.starts_with("FLAC") => Some("FLAC"),
+            Some(c) if c.starts_with("MP4A") || c.starts_with("AAC") => Some("AAC"),
+            Some(c) if c.starts_with("ALAC") => Some("ALAC"),
+            _ => None,
+        };
+        let channels = match signal.channels {
+            1 => "mono".to_string(),
+            2 => "stereo".to_string(),
+            n => format!("{n} channels (as stereo)"),
+        };
+        let source = [codec.map(str::to_string), signal.bits.map(|b| format!("{b} bit")), Some(khz(signal.rate)), Some(channels)];
+        row(ui, "This song", &source.into_iter().flatten().collect::<Vec<_>>().join(" · "), |_| {});
+        divider(ui);
+        let sample = match signal.out_format.as_str() {
+            "f32" => "32-bit float",
+            "f64" => "64-bit float",
+            "i32" | "u32" => "32 bit",
+            "i24" | "u24" => "24 bit",
+            "i16" | "u16" => "16 bit",
+            other => other,
+        };
+        row(ui, "To the sound server", &format!("{} · {sample}", khz(signal.out_rate)), |_| {});
+        divider(ui);
+
+        let mut changes = Vec::new();
+        if signal.out_rate != signal.rate {
+            changes.push(format!("converted from {} to {}", khz(signal.rate), khz(signal.out_rate)));
+        }
+        if self.cfg.volume < 0.995 {
+            changes.push(format!("volume {:.0} %", self.cfg.volume.max(0.0) * 100.0));
+        }
+        let level = signal.loudness.map_or(1.0, |l| l.factor(self.cfg.normalize()));
+        if (level - 1.0).abs() > 0.001 {
+            changes.push(format!("loudness {:+.1} dB", 20.0 * level.log10()));
+        }
+        if self.cfg.eq.enabled {
+            changes.push("equalizer".to_string());
+        }
+        if self.winamp.is_some() && self.cfg.winamp.balance != 0.0 {
+            changes.push("balance".to_string());
+        }
+        if sample == "16 bit" && signal.bits.is_some_and(|b| b > 16) {
+            changes.push("cut to 16 bit".to_string());
+        }
+        let crossfade = self.cfg.transition != TransitionMode::Off;
+        let (title, text) = if changes.is_empty() {
+            let note = if crossfade { " (except where songs crossfade)" } else { "" };
+            ("Bit-perfect", format!("Oxytide hands the song on unchanged{note}."))
+        } else {
+            ("Changed by Oxytide", format!("{}.", capitalise(&changes.join(", "))))
+        };
+        row(ui, title, &text, |_| {});
+        if signal.out_rate != signal.rate {
+            ui.add_space(10.0);
+            if cfg!(target_os = "linux") {
+                note(ui, &format!(
+                    "The sound server runs at {}. PipeWire takes a song at its own rate when that rate is listed in default.clock.allowed-rates; Oxytide then plays it unconverted.",
+                    khz(signal.out_rate)
+                ));
+            } else {
+                note(ui, &format!("Windows mixes at {}. The device's format in the Windows sound settings sets that rate.", khz(signal.out_rate)));
+            }
+        }
     }
 
     fn output_device_row(&mut self, ui: &mut Ui) {
@@ -1032,4 +1121,14 @@ fn usage_bar(ui: &mut Ui, share: f32) {
     let mut filled = rect;
     filled.set_width(rect.width() * share);
     p.rect_filled(filled, 3.0, color);
+}
+
+/// "44.1 kHz", "96 kHz".
+fn khz(rate: u32) -> String {
+    if rate.is_multiple_of(1000) { format!("{} kHz", rate / 1000) } else { format!("{:.1} kHz", f64::from(rate) / 1000.0) }
+}
+
+fn capitalise(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }

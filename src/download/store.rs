@@ -31,6 +31,11 @@ pub struct Meta {
     pub sample_rate: Option<u32>,
     pub replay_gain: Option<f32>,
     pub peak: Option<f32>,
+    /// The album's `ReplayGain` and peak (songs saved before 1.1 do not have them).
+    #[serde(default)]
+    pub album_replay_gain: Option<f32>,
+    #[serde(default)]
+    pub album_peak: Option<f32>,
     /// Length and SHA-256 of the audio.
     pub len: u64,
     pub sha256: String,
@@ -232,6 +237,8 @@ mod tests {
             sample_rate: None,
             replay_gain: None,
             peak: None,
+            album_replay_gain: None,
+            album_peak: None,
             len: 1,
             sha256: String::new(),
             segments: None,
