@@ -327,8 +327,11 @@ impl TidalClient {
             if !token.is_empty() {
                 req = req.header("Authorization", format!("Bearer {token}"));
             }
+            let began = std::time::Instant::now();
             let resp = req.send().await?;
             let status = resp.status();
+            // the address without its query (ids only; the token travels in a header)
+            log::debug!("GET {url} -> {} in {:?}", status.as_u16(), began.elapsed());
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
                 if is_playbackinfo_sub_status(&body) {

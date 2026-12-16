@@ -116,6 +116,32 @@ pub fn trim_heap() {
     }
 }
 
+/// Keep a cache folder under `limit` bytes: once it is over, delete the files written longest ago
+/// until it is down to three quarters. Folders inside it are left alone.
+pub fn prune_dir(dir: &Path, limit: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let meta = e.metadata().ok().filter(std::fs::Metadata::is_file)?;
+            Some((e.path(), meta.len(), meta.modified().ok()?))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= limit {
+        return;
+    }
+    files.sort_by_key(|f| f.2);
+    for (path, size, _) in files {
+        if total <= limit / 4 * 3 {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

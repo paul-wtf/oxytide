@@ -24,6 +24,15 @@ use crate::model::Track;
 use crate::transition::{self, Transition};
 #[cfg(test)]
 pub use decode::decode_some;
+
+/// Open a connection to where a track's bytes come from (see `stream::warm`).
+pub fn warm(source: &Source) {
+    match source {
+        Source::File(url) => stream::warm(url),
+        Source::Segments { init, .. } => stream::warm(init),
+        Source::Local(_) => {}
+    }
+}
 #[cfg(test)]
 pub use decode::tests::wav as test_wav;
 #[cfg(test)]

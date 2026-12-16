@@ -24,6 +24,16 @@ pub fn read<T: DeserializeOwned>(name: &str) -> Option<T> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Upper bound for the cached lists and pages (the folder is pruned at start).
+const LIMIT: u64 = 256 * 1024 * 1024;
+
+/// Keep the list cache within its bound (call off the UI thread).
+pub fn prune() {
+    if let Some(dir) = dir() {
+        crate::fsx::prune_dir(&dir, LIMIT);
+    }
+}
+
 /// Store a list: private to this user (it shows what they listen to) and never half written.
 pub fn write<T: Serialize>(name: &str, value: &T) {
     let Some(path) = file(name) else { return };

@@ -1,6 +1,7 @@
 //! Background network worker. Owns the TIDAL client and runs it on a tokio
 //! runtime, communicating with the UI thread over channels.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -65,6 +66,11 @@ pub enum Cmd {
         preload: bool,
     },
     Image(String),
+    /// The pointer rests on a song: fetch its stream address and open a connection to where its
+    /// bytes come from, so a click starts it at once.
+    Prepare {
+        track_id: u64,
+    },
     /// TIDAL's listening activity of a year (`None`: the newest).
     LoadRewind {
         year: Option<i32>,
@@ -256,13 +262,17 @@ impl Net {
 
         let mut client = TidalClient::new(country_code)?;
         client.set_tokens(&tokens);
+
         // a refreshed sign-in is saved at once, whichever request needed it
         let sink = ev_tx.clone();
         client.on_tokens(Arc::new(move |tokens| {
             let _ = sink.send(Ev::Tokens(tokens));
         }));
 
-        rt.spawn_blocking(prune_cache);
+        rt.spawn_blocking(|| {
+            prune_cover_cache();
+            crate::cache::prune();
+        });
         #[cfg(debug_assertions)]
         if crate::demo::enabled() {
             rt.spawn(crate::demo::worker(cmd_rx, ev_tx));
@@ -300,6 +310,7 @@ async fn worker(
     let mut import_job = 0u64;
     let reads = Arc::new(Semaphore::new(PARALLEL_READS));
     let images = Arc::new(Semaphore::new(PARALLEL_IMAGES));
+    let prepared = Prepared::default();
     // the worker is the only reader of its queue: it must never wait for room in it
     let requeue = |cmd: Cmd| {
         let tx = tx.clone();
@@ -321,11 +332,13 @@ async fn worker(
             | Cmd::Radio { .. }
             | Cmd::AlbumInfo { .. }
             | Cmd::ArtistPicture { .. }
+            | Cmd::OpenLink { .. }
+            | Cmd::Prepare { .. }
             | Cmd::Search(_) => {
-                let (client, ev, reads) = (client.clone(), ev.clone(), reads.clone());
+                let (client, ev, reads, prepared) = (client.clone(), ev.clone(), reads.clone(), prepared.clone());
                 tokio::spawn(async move {
                     let Ok(_turn) = reads.acquire_owned().await else { return };
-                    read_only(client, cmd, ev).await;
+                    read_only(client, cmd, ev, &prepared).await;
                 });
                 continue;
             }
@@ -334,7 +347,10 @@ async fn worker(
         match cmd {
             Cmd::Login => login(&mut client, &ev).await,
             Cmd::Logout => client.clear_tokens(),
-            Cmd::SetQuality(quality) => client.set_max_quality(&quality),
+            Cmd::SetQuality(quality) => {
+                client.set_max_quality(&quality);
+                prepared.clear();
+            }
             Cmd::LoadUser => load_user(&mut client, &ev).await,
             Cmd::ResolveTrack { .. }
             | Cmd::ResolveDownload { .. }
@@ -345,6 +361,8 @@ async fn worker(
             | Cmd::Radio { .. }
             | Cmd::AlbumInfo { .. }
             | Cmd::ArtistPicture { .. }
+            | Cmd::OpenLink { .. }
+            | Cmd::Prepare { .. }
             // answered on their own task above
             | Cmd::Search(_) => {}
             Cmd::SetLiked { track_id, liked } => {
@@ -481,7 +499,6 @@ async fn worker(
                     });
                 });
             }
-            Cmd::OpenLink { link, show } => open_link(&mut client, &ev, link, show).await,
             Cmd::Image(url) => {
                 let (http, ev, images) = (client.http(), ev.clone(), images.clone());
                 tokio::spawn(async move {
@@ -493,14 +510,67 @@ async fn worker(
     }
 }
 
+/// Stream addresses fetched ahead of a click (and the last ones played), for a minute: the
+/// addresses are signed for a limited time.
+#[derive(Clone, Default)]
+struct Prepared(Arc<std::sync::Mutex<HashMap<u64, (StreamInfo, std::time::Instant)>>>);
+
+const PREPARED_FOR: Duration = Duration::from_secs(60);
+const PREPARED_MAX: usize = 32;
+
+impl Prepared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, (StreamInfo, std::time::Instant)>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get(&self, track_id: u64) -> Option<StreamInfo> {
+        self.lock().get(&track_id).filter(|(_, at)| at.elapsed() < PREPARED_FOR).map(|(info, _)| info.clone())
+    }
+
+    fn put(&self, track_id: u64, info: StreamInfo) {
+        let mut map = self.lock();
+        map.retain(|_, (_, at)| at.elapsed() < PREPARED_FOR);
+        if map.len() >= PREPARED_MAX {
+            if let Some(oldest) = map.iter().min_by_key(|(_, (_, at))| *at).map(|(id, _)| *id) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(track_id, (info, std::time::Instant::now()));
+    }
+
+    fn clear(&self) {
+        self.lock().clear();
+    }
+}
+
 /// The commands that only read: each runs on its own copy of the client.
-async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>) {
+async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: &Prepared) {
     match cmd {
+        Cmd::OpenLink { link, show } => open_link(&mut client, &ev, link, show).await,
+        Cmd::Prepare { track_id } => {
+            let info = match prepared.get(track_id) {
+                Some(info) => info,
+                None => match client.stream_info(track_id).await {
+                    Ok(info) => {
+                        prepared.put(track_id, info.clone());
+                        info
+                    }
+                    Err(e) => {
+                        log::debug!("could not prepare {track_id}: {}", crate::http::describe(&e));
+                        return;
+                    }
+                },
+            };
+            crate::audio::warm(&info.source);
+        }
         Cmd::LoadPlaylist { uuid } => match client.collection_tracks(&uuid).await {
             Ok(tracks) => send_tracks(&ev, uuid, tracks),
             Err(e) => send_error(&ev, &e),
         },
-        Cmd::ResolveTrack { track_id, preload } => match client.stream_info(track_id).await {
+        Cmd::ResolveTrack { track_id, preload } => match match prepared.get(track_id) {
+            Some(info) => Ok(info),
+            None => client.stream_info(track_id).await.inspect(|info| prepared.put(track_id, info.clone())),
+        } {
             Ok(info) => {
                 let _ = ev.send(Ev::Stream { track_id, info, preload });
             }
@@ -809,41 +879,64 @@ fn urlencode(text: &str) -> String {
     out
 }
 
+/// An artist page: its five parts are asked for at once (each on a copy of the client) and the
+/// page is sent when all are there; the finished page is kept on disk for the next visit.
 async fn load_artist(client: &mut TidalClient, ev: &Sender<Ev>, id: u64) {
-    let artist = client.artist_info(id).await.unwrap_or_else(|e| {
-        log::warn!("artist info failed: {}", crate::http::describe(&e));
-        crate::model::Artist { id, ..Default::default() }
-    });
-    let mut page = ArtistPage { artist, ..Default::default() };
-    let _ = ev.send(Ev::Artist(Box::new(page.clone())));
-
-    match client.collection_tracks(&format!("artist:{id}")).await {
+    let warn = |what: &str, e: &anyhow::Error| log::warn!("artist {what} failed: {}", crate::http::describe(e));
+    let (mut a, mut b, mut c, mut d) = (client.clone(), client.clone(), client.clone(), client.clone());
+    let top = format!("artist:{id}");
+    let (artist, top_tracks, albums, eps_and_singles, compilations) = tokio::join!(
+        client.artist_info(id),
+        a.collection_tracks(&top),
+        b.artist_albums(id, "ALBUMS"),
+        c.artist_albums(id, "EPSANDSINGLES"),
+        d.artist_albums(id, "COMPILATIONS"),
+    );
+    let mut page = ArtistPage {
+        artist: artist.unwrap_or_else(|e| {
+            warn("info", &e);
+            crate::model::Artist { id, ..Default::default() }
+        }),
+        ..Default::default()
+    };
+    let mut complete = true;
+    match top_tracks {
         Ok(tracks) => page.top_tracks = tracks,
-        Err(e) => log::warn!("artist top tracks failed: {}", crate::http::describe(&e)),
+        Err(e) => {
+            warn("top tracks", &e);
+            complete = false;
+        }
     }
-    let _ = ev.send(Ev::Artist(Box::new(page.clone())));
-
-    match client.artist_albums(id, "ALBUMS").await {
+    match albums {
         Ok(list) => page.albums = list,
-        Err(e) => log::warn!("artist albums failed: {}", crate::http::describe(&e)),
+        Err(e) => {
+            warn("albums", &e);
+            complete = false;
+        }
     }
-    let _ = ev.send(Ev::Artist(Box::new(page.clone())));
-
-    match client.artist_albums(id, "EPSANDSINGLES").await {
+    match eps_and_singles {
         Ok(list) => {
             let (singles, eps) = list.into_iter().partition(|a| a.kind.as_deref() == Some("SINGLE"));
             page.singles = singles;
             page.eps = eps;
         }
-        Err(e) => log::warn!("artist EPs failed: {}", crate::http::describe(&e)),
+        Err(e) => {
+            warn("EPs", &e);
+            complete = false;
+        }
     }
-    let _ = ev.send(Ev::Artist(Box::new(page.clone())));
-
-    match client.artist_albums(id, "COMPILATIONS").await {
+    match compilations {
         Ok(list) => page.compilations = list,
-        Err(e) => log::warn!("artist compilations failed: {}", crate::http::describe(&e)),
+        Err(e) => {
+            warn("compilations", &e);
+            complete = false;
+        }
     }
     page.done = true;
+    // only a whole page replaces the one on disk
+    if complete && !page.artist.name.is_empty() {
+        crate::cache::write(&format!("artist-{id}"), &page);
+    }
     let _ = ev.send(Ev::Artist(Box::new(page)));
 }
 
@@ -988,31 +1081,15 @@ fn cache_file(url: &str) -> Option<std::path::PathBuf> {
     cache_dir().map(|d| d.join(format!("{hash:016x}.img")))
 }
 
-/// Delete the least recently written covers once the cache grows too large.
-fn prune_cache() {
-    let Some(dir) = cache_dir() else { return };
-    let Ok(entries) = std::fs::read_dir(&dir) else { return };
-    let mut files: Vec<_> = entries
-        .filter_map(std::result::Result::ok)
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            Some((e.path(), meta.len(), meta.modified().ok()?))
-        })
-        .collect();
-    let mut total: u64 = files.iter().map(|f| f.1).sum();
-    if total <= CACHE_LIMIT_BYTES {
-        return;
-    }
-    files.sort_by_key(|f| f.2);
-    for (path, size, _) in files {
-        if total <= CACHE_LIMIT_BYTES * 3 / 4 {
-            break;
-        }
-        if std::fs::remove_file(path).is_ok() {
-            total = total.saturating_sub(size);
-        }
+/// Keep the cover cache within its bound (call off the async threads).
+pub fn prune_cover_cache() {
+    if let Some(dir) = cache_dir() {
+        crate::fsx::prune_dir(&dir, CACHE_LIMIT_BYTES);
     }
 }
+
+/// Covers written since the cache was last pruned.
+static COVERS_WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 async fn fetch_image(http: reqwest::Client, url: String, ev: Sender<Ev>) {
     let path = cache_file(&url);
@@ -1038,7 +1115,14 @@ async fn fetch_image(http: reqwest::Client, url: String, ev: Sender<Ev>) {
     };
     if decode_and_send(&url, bytes.clone(), &ev).await {
         if let Some(path) = path {
-            let _ = tokio::task::spawn_blocking(move || crate::fsx::write_cache(&path, &bytes)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::fsx::write_cache(&path, &bytes);
+                // now and then, see that the folder stays within its bound
+                if COVERS_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 256 == 255 {
+                    prune_cover_cache();
+                }
+            })
+            .await;
         }
     }
 }

@@ -28,6 +28,11 @@ pub fn client(timeout: Duration) -> Result<reqwest::Client> {
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
+        // the next click should not wait for a new connection to TIDAL
+        .pool_idle_timeout(Duration::from_secs(600))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
         .https_only(https_only())
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
         .build()

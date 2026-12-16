@@ -269,6 +269,10 @@ pub struct App {
     activation_token: Option<String>,
     /// The desktop has no tray for the icon.
     no_tray: bool,
+    /// The song row under the pointer, and since when.
+    hover: Option<(u64, Instant)>,
+    /// Songs made ready to play lately (see `prepare_hovered`).
+    prepared: std::collections::VecDeque<(u64, Instant)>,
     /// The folder dialog for downloads, while it is open.
     download_pick: Option<std::sync::mpsc::Receiver<std::path::PathBuf>>,
     dialog: Option<Dialog>,
@@ -491,6 +495,8 @@ impl App {
             confirm_clear_downloads: false,
             download_pick: None,
             no_tray: false,
+            hover: None,
+            prepared: std::collections::VecDeque::new(),
             #[cfg(target_os = "linux")]
             surface: None,
             #[cfg(target_os = "linux")]
@@ -644,6 +650,10 @@ impl App {
                 if logged_in {
                     app.net.send(Cmd::Radio { track_id: track.id });
                 }
+            }
+            if logged_in && !app.downloads.is_saved(track.id) {
+                // pressing play continues at once
+                app.net.send(Cmd::Prepare { track_id: track.id });
             }
             app.current = Some(track);
             app.finished = true;
@@ -1747,14 +1757,14 @@ impl App {
         self.current_artist = Some(id);
         self.artist_all_tracks = false;
         if !self.artist_pages.contains_key(&id) {
-            let page = ArtistPage { artist: hint.unwrap_or(Artist { id, ..Default::default() }), ..Default::default() };
+            // the page as it was last time, at once; the fresh one replaces it when it arrives
+            let page = crate::cache::read::<ArtistPage>(&format!("artist-{id}"))
+                .unwrap_or_else(|| ArtistPage { artist: hint.unwrap_or(Artist { id, ..Default::default() }), ..Default::default() });
             self.artist_pages.insert(id, page, 1);
         }
         self.net.send(Cmd::LoadArtist { id });
     }
 
-    /// Open a Spotify or TIDAL link (pasted, passed on the command line or
-    /// handed over by a second instance).
     /// A message from a second instance: a command, an activation token, or a link.
     fn ipc_message(&mut self, text: &str) {
         match text {
@@ -1797,6 +1807,8 @@ impl App {
         }
     }
 
+    /// Open a Spotify or TIDAL link (pasted, passed on the command line or
+    /// handed over by a second instance).
     fn open_external(&mut self, text: &str) {
         self.show_window();
         let Some(link) = link::parse(text) else { return };
@@ -1853,6 +1865,39 @@ impl App {
     // ----------------------------------------------------------- misc helpers
 
     /// Load covers that every view is about to need, before anything is drawn.
+    /// A song the pointer has rested on for a moment is made ready to play: its stream address
+    /// is fetched and the connection to its CDN opened, which saves about half a second when it
+    /// is clicked. Each song at most once a minute; nothing while offline or for saved songs.
+    fn prepare_hovered(&mut self, ctx: &egui::Context) {
+        let hovered = ctx.data_mut(|d| d.remove_temp::<u64>(egui::Id::new(HOVERED_TRACK)));
+        let Some(id) = hovered else {
+            self.hover = None;
+            return;
+        };
+        let since = match self.hover {
+            Some((h, at)) if h == id => at,
+            _ => {
+                self.hover = Some((id, Instant::now()));
+                ctx.request_repaint_after(HOVER_PREPARE);
+                return;
+            }
+        };
+        if since.elapsed() < HOVER_PREPARE {
+            ctx.request_repaint_after(HOVER_PREPARE.saturating_sub(since.elapsed()));
+            return;
+        }
+        self.prepared.retain(|(_, at)| at.elapsed() < PREPARED_AGAIN);
+        let playing_it = self.current.as_ref().is_some_and(|t| t.id == id) && self.loading.is_none() && !self.finished;
+        if self.offline || playing_it || self.downloads.is_saved(id) || self.prepared.iter().any(|(p, _)| *p == id) {
+            return;
+        }
+        if self.prepared.len() >= 16 {
+            self.prepared.pop_front();
+        }
+        self.prepared.push_back((id, Instant::now()));
+        self.net.send(Cmd::Prepare { track_id: id });
+    }
+
     fn prefetch_covers(&mut self) {
         let mut urls: Vec<String> = Vec::new();
         urls.extend(self.current.as_ref().and_then(|t| t.cover_url(COVER_NOW)));
@@ -1870,6 +1915,15 @@ impl App {
         if let Some(open) = &self.open_playlist {
             urls.extend(open.cover.clone());
             urls.extend(open.tracks.iter().take(60).filter_map(|t| t.cover_url(COVER_ROW)));
+        }
+        if self.view == View::Artist {
+            if let Some(page) = self.current_artist.and_then(|id| self.artist_pages.get(&id)) {
+                urls.extend(page.artist.picture_url(320));
+                urls.extend(page.top_tracks.iter().take(10).filter_map(|t| t.cover_url(COVER_ROW)));
+                for list in [&page.albums, &page.eps, &page.singles, &page.compilations] {
+                    urls.extend(list.iter().take(24).filter_map(|a| a.cover_url(320)));
+                }
+            }
         }
         for url in urls {
             if self.sync_budget == 0 {
@@ -5587,6 +5641,7 @@ impl eframe::App for App {
         self.sync_budget = 24;
         self.window_events(ctx);
         self.tick();
+        self.prepare_hovered(ctx);
         self.prefetch_covers();
         let full = self.now_open && self.current.is_some() && self.user.is_some();
         if full && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() {
@@ -5821,6 +5876,11 @@ impl eframe::App for App {
 
 /// Cover textures kept at most (bytes on the GPU); what is on screen stays regardless.
 const TEXTURE_BYTES: usize = 96 * 1024 * 1024;
+/// How long the pointer rests on a song before it is made ready to play.
+const HOVER_PREPARE: Duration = Duration::from_millis(150);
+/// A prepared stream address is kept a minute; prepare a song again after that.
+const PREPARED_AGAIN: Duration = Duration::from_secs(50);
+const HOVERED_TRACK: &str = "oxytide-hovered-track";
 /// Covers on disk are decoded in the frame (no pop-in) only while the frame has not taken this long;
 /// the rest come from the network worker's threads.
 const SYNC_DECODE_TIME: Duration = Duration::from_millis(6);
@@ -5990,7 +6050,6 @@ struct TrackCtx<'a> {
     offline: bool,
 }
 
-/// The right-click menu of a track (list rows and the player).
 /// A desktop notification (Linux: `notify-send`, its arguments one by one).
 fn notify(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
@@ -6118,6 +6177,7 @@ fn collection_kind(uuid: &str) -> &'static str {
     }
 }
 
+/// The right-click menu of a track (list rows and the player).
 fn track_menu(
     ui: &mut egui::Ui,
     track: &Track,
@@ -6252,6 +6312,10 @@ fn track_row(
         ui.multiply_opacity(0.4);
     }
     let hovered = ui.rect_contains_pointer(rect);
+    if hovered {
+        // the app gets the song ready in case it is clicked (see `prepare_hovered`)
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(HOVERED_TRACK), track.id));
+    }
     let painter = ui.painter();
     if is_current {
         ui::paint_current_row(painter, rect);

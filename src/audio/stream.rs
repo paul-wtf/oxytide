@@ -93,6 +93,11 @@ fn client() -> Option<&'static reqwest::Client> {
                 .connect_timeout(Duration::from_secs(10))
                 // no limit for the whole answer (a paused track holds it open), but for each read
                 .read_timeout(Duration::from_secs(20))
+                // a connection to the CDN costs about half a second to open: keep it for a while
+                .pool_idle_timeout(Duration::from_secs(600))
+                .http2_keep_alive_interval(Duration::from_secs(30))
+                .http2_keep_alive_timeout(Duration::from_secs(10))
+                .http2_keep_alive_while_idle(true)
                 .https_only(!cfg!(debug_assertions))
                 .redirect(reqwest::redirect::Policy::limited(3))
                 .build()
@@ -100,6 +105,23 @@ fn client() -> Option<&'static reqwest::Client> {
                 .ok()
         })
         .as_ref()
+}
+
+/// Open a connection to where a track's bytes come from before it plays: the handshake with the
+/// CDN (about half a second when cold) is then done when the track starts. Asks for one byte.
+pub fn warm(url: &str) {
+    let (Some(rt), Some(client)) = (runtime(), client()) else { return };
+    let request = client.get(url).header(reqwest::header::RANGE, "bytes=0-0");
+    rt.spawn(async move {
+        let began = std::time::Instant::now();
+        match request.send().await {
+            Ok(resp) => {
+                let _ = resp.bytes().await;
+                log::debug!("connection to the stream ready in {:?}", began.elapsed());
+            }
+            Err(e) => log::debug!("could not warm the stream: {}", crate::http::redact(&e.to_string())),
+        }
+    });
 }
 
 /// Reads a track's bytes for the decoder; dropping it ends the download.
