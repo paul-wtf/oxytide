@@ -110,7 +110,13 @@ fn main() -> eframe::Result<()> {
 
     #[cfg(unix)]
     watch_signals();
-    let mut app = app::App::new(link_arg);
+    let mut app = match app::App::new(link_arg) {
+        Ok(app) => app,
+        Err(e) => {
+            log::error!("could not start: {e:#}");
+            return Err(eframe::Error::AppCreation(e.into()));
+        }
+    };
     let mut first = true;
     loop {
         let app_ref = &mut app;

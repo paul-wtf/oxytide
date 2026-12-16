@@ -96,10 +96,11 @@ pub struct Discord {
 impl Discord {
     pub fn spawn(enabled: bool) -> Self {
         let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("oxytide-discord".into())
-            .spawn(move || Worker::new(enabled).run(rx))
-            .expect("spawn discord thread");
+        let spawned = std::thread::Builder::new().name("oxytide-discord".into()).spawn(move || Worker::new(enabled).run(rx));
+        if let Err(e) = spawned {
+            // without the thread, commands go nowhere: no Discord status, nothing else lost
+            log::warn!("no Discord thread: {e}");
+        }
         Self { tx }
     }
 

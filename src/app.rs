@@ -411,7 +411,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(start_link: Option<String>) -> Self {
+    pub fn new(start_link: Option<String>) -> anyhow::Result<Self> {
 
         let cfg = Settings::load();
         #[cfg(debug_assertions)]
@@ -423,7 +423,7 @@ impl App {
             token_type: "Bearer".to_string(),
             user_id: cfg.user_id,
         };
-        let net = Net::spawn(cfg.country_code.clone(), tokens).expect("start network worker");
+        let net = Net::spawn(cfg.country_code.clone(), tokens)?;
         net.send(Cmd::SetQuality(cfg.stream_quality.api().to_string()));
         let eq_shared = EqShared::new(cfg.eq.clone());
         let audio = Audio::spawn(cfg.volume, cfg.output_device.clone(), eq_shared.clone(), cfg.transition(), cfg.normalize);
@@ -662,7 +662,7 @@ impl App {
         if let Some(from) = std::env::var_os("OXYTIDE_INSTALLED_FROM") {
             app.toast(format!("Oxytide is installed. You can delete the downloaded file ({}).", std::path::Path::new(&from).display()));
         }
-        app
+        Ok(app)
     }
 
     // ---------------------------------------------------------------- events
@@ -2454,7 +2454,7 @@ impl App {
         if !self.profile_menu_open || self.user.is_none() {
             return;
         }
-        let user = self.user.as_ref().unwrap();
+        let Some(user) = self.user.as_ref() else { return };
         let (name, country) = (user.name.clone(), user.country.clone());
         let mut open_settings = false;
         let mut open_rewind = false;
@@ -5574,7 +5574,7 @@ impl eframe::App for App {
                 match button {
                     egui::PointerButton::Extra1 => self.go_back(),
                     egui::PointerButton::Extra2 => self.go_forward(),
-                    _ => unreachable!(),
+                    _ => {}
                 }
             }
         });

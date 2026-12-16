@@ -335,9 +335,11 @@ pub fn palette_from_rgba(rgba: &[u8], width: usize, height: usize) -> [Color32; 
         }
         picked.push(c);
     }
-    let mut fill = DEFAULT_PALETTE.iter();
-    while picked.len() < 3 {
-        picked.push(*fill.next().unwrap());
+    for c in DEFAULT_PALETTE {
+        if picked.len() >= 3 {
+            break;
+        }
+        picked.push(c);
     }
     [picked[0], picked[1], picked[2]]
 }

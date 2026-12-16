@@ -343,7 +343,8 @@ async fn worker(
             | Cmd::Radio { .. }
             | Cmd::AlbumInfo { .. }
             | Cmd::ArtistPicture { .. }
-            | Cmd::Search(_) => unreachable!("handled above"),
+            // answered on their own task above
+            | Cmd::Search(_) => {}
             Cmd::SetLiked { track_id, liked } => {
                 if let Err(e) = client.set_liked(track_id, liked).await {
                     send_error(&ev, e);
