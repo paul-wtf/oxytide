@@ -268,9 +268,8 @@ pub struct App {
     /// The surface of the window just closed to the tray, until it is off the screen.
     #[cfg(target_os = "linux")]
     closed_surface: Option<crate::activation::Surface>,
-    /// The window had the focus at the last frame, and when it lost it.
-    was_focused: bool,
-    unfocused_at: Option<Instant>,
+    /// When the window was opened (the settings button calls for the Rewind after that).
+    window_opened: Instant,
     #[cfg(target_os = "linux")]
     activation_token: Option<String>,
     /// The desktop has no tray for the icon.
@@ -507,8 +506,7 @@ impl App {
             surface: None,
             #[cfg(target_os = "linux")]
             closed_surface: None,
-            was_focused: false,
-            unfocused_at: None,
+            window_opened: Instant::now(),
             #[cfg(target_os = "linux")]
             activation_token: None,
             rewind: None,
@@ -2143,11 +2141,11 @@ impl App {
                 }
                 SysEvent::Show => self.show_window(),
                 SysEvent::ToggleWindow => {
-                    let focused = self.egui_ctx.as_ref().is_some_and(|c| c.input(|i| i.viewport().focused.unwrap_or(true)));
-                    // a click on the tray icon gives the panel the focus first (KDE): a window
-                    // that had it a moment ago was in front, and the click means "hide"
-                    let just_had = self.unfocused_at.is_some_and(|at| at.elapsed() < TRAY_CLICK_FOCUS);
-                    if self.window_hidden || !(focused || just_had) {
+                    // an open window goes to the tray, whether it has the focus or not (a click on
+                    // the icon takes the focus away from it first on KDE); a minimised or closed
+                    // one comes back
+                    let minimized = self.egui_ctx.as_ref().is_some_and(|c| c.input(|i| i.viewport().minimized == Some(true)));
+                    if self.window_hidden || self.egui_ctx.is_none() || minimized {
                         self.show_window();
                     } else {
                         self.hide_window();
@@ -2208,11 +2206,6 @@ impl App {
 
     /// The window's own events: a request to close it, and (Windows) the desktop showing it again.
     fn window_events(&mut self, ctx: &egui::Context) {
-        let focused = ctx.input(|i| i.viewport().focused) == Some(true);
-        if self.was_focused && !focused {
-            self.unfocused_at = Some(Instant::now());
-        }
-        self.was_focused = focused;
         // a window we hid that has the focus again was brought back by the desktop itself
         if self.window_hidden && self.hidden_at.elapsed() > HIDE_SETTLE && ctx.input(|i| i.viewport().focused == Some(true)) {
             self.window_hidden = false;
@@ -2251,8 +2244,7 @@ impl App {
         self.window_wanted = false;
         self.window_hidden = false;
         self.closing_to_tray = false;
-        self.was_focused = false;
-        self.unfocused_at = None;
+        self.window_opened = Instant::now();
         self.frame_at = Instant::now();
     }
 
@@ -2525,11 +2517,25 @@ impl App {
         pointer_on_hover(&resp);
         let color = if self.profile_menu_open { accent() } else { ui::TEXT };
         top_tile(ui, settings_tile, resp.hovered(), self.profile_menu_open, icons::GEAR, 21.0, color, egui::FontFamily::Proportional);
-        if self.update.available.is_some() {
-            // a new version is waiting
+        if self.update.available.is_some() || self.rewind_waiting() {
+            // a new version is waiting, or the year's Rewind
             let dot = settings_tile.right_top() + egui::vec2(-8.0, 8.0);
             ui.painter().circle_filled(dot, 5.5, ui::panel_solid());
             ui.painter().circle_filled(dot, 4.0, accent());
+        }
+        if self.rewind_waiting() {
+            // the Rewind is there: three rings go out from the button once after the start
+            let t = self.window_opened.elapsed().as_secs_f32() - REWIND_CALL_AFTER;
+            if (0.0..REWIND_CALL_FOR).contains(&t) {
+                let phase = (t / REWIND_CALL_FOR * 3.0).fract();
+                let ring = settings_tile.expand(2.0 + phase * 12.0);
+                let alpha = ((1.0 - phase) * 200.0) as u8;
+                let color = egui::Color32::from_rgba_unmultiplied(accent().r(), accent().g(), accent().b(), alpha);
+                ui.painter().rect_stroke(ring, 12.0_f32 + phase * 6.0, egui::Stroke::new(2.0_f32, color), egui::StrokeKind::Outside);
+                ui.ctx().request_repaint();
+            } else if t < 0.0 {
+                ui.ctx().request_repaint_after(Duration::from_secs_f32(-t));
+            }
         }
         if resp.on_hover_text("Settings").clicked() {
             self.profile_menu_open = !self.profile_menu_open;
@@ -2568,8 +2574,18 @@ impl App {
                         });
                         ui.add_space(4.0);
                         ui.separator();
-                        if menu_item(ui, icons::SPARKLE, "Rewind").clicked() {
-                            open_rewind = true;
+                        // the year in review: in December only
+                        let (year, month) = today();
+                        if month == 12 {
+                            let label = format!("Your {year} Rewind");
+                            let item = menu_item(ui, icons::SPARKLE, &label);
+                            if self.cfg.rewind_seen != year {
+                                let dot = egui::pos2(item.rect.right() - 14.0, item.rect.center().y);
+                                ui.painter().circle_filled(dot, 4.0, accent());
+                            }
+                            if item.clicked() {
+                                open_rewind = true;
+                            }
                         }
                         if menu_item(ui, icons::GEAR, "Settings").clicked() {
                             open_settings = true;
@@ -3289,16 +3305,6 @@ impl App {
         });
         ui.add_space(6.0);
 
-        // in December and January, the year in review waits on top of Home
-        let (year, month) = today();
-        if self.user.is_some() && (month == 12 || month == 1) {
-            let year = if month == 1 { year - 1 } else { year };
-            if rewind_banner(ui, year).clicked() {
-                self.open_rewind(Some(year));
-            }
-            ui.add_space(10.0);
-        }
-
         let mine = ("Your playlists".to_string(), self.all_playlists());
         let mut sections: Vec<(String, Vec<Playlist>)> = Vec::new();
         let (mixes, rest): (Vec<_>, Vec<_>) = self
@@ -3834,9 +3840,20 @@ impl App {
 
     // ----------------------------------------------------------- view: rewind
 
+    /// It is December and this year's Rewind has not been opened yet.
+    fn rewind_waiting(&self) -> bool {
+        let (year, month) = today();
+        month == 12 && self.user.is_some() && self.cfg.rewind_seen != year
+    }
+
     fn open_rewind(&mut self, year: Option<i32>) {
         if self.view != View::Rewind {
             self.push_history();
+        }
+        let (now, month) = today();
+        if month == 12 && self.cfg.rewind_seen != now {
+            self.cfg.rewind_seen = now;
+            self.touch();
         }
         self.view = View::Rewind;
         self.open_playlist = None;
@@ -5988,8 +6005,9 @@ impl Textures {
 const FRAME_GAP: Duration = Duration::from_micros(6_900);
 /// Windows can hide a window and show it again as it was; elsewhere going to the tray closes it.
 const KEEP_HIDDEN_WINDOW: bool = cfg!(windows);
-/// How long after losing the focus a window still counts as in front for a click on the tray.
-const TRAY_CLICK_FOCUS: Duration = Duration::from_millis(800);
+/// The settings button calls for the Rewind this long after the start, for this long.
+const REWIND_CALL_AFTER: f32 = 1.5;
+const REWIND_CALL_FOR: f32 = 3.0;
 /// Hiding takes the desktop a moment; until then a second click on "close" can still arrive.
 const HIDE_SETTLE: Duration = Duration::from_secs(2);
 
@@ -6193,20 +6211,6 @@ fn group_thousands(n: u64) -> String {
     out
 }
 
-/// The card on Home that leads to the year in review.
-fn rewind_banner(ui: &mut egui::Ui, year: i32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 84.0), egui::Sense::click());
-    pointer_on_hover(&resp);
-    let p = ui.painter();
-    let fill = ui::with_alpha(accent(), if resp.hovered() { 70 } else { 46 });
-    p.rect_filled(rect, 16.0, fill);
-    p.rect_stroke(rect, 16.0, egui::Stroke::new(1.0_f32, ui::with_alpha(accent(), 120)), egui::StrokeKind::Inside);
-    ui::paint_icon(p, egui::pos2(rect.left() + 38.0, rect.center().y), icons::SPARKLE, 30.0, accent(), ui::fill_family());
-    p.text(egui::pos2(rect.left() + 72.0, rect.center().y - 11.0), egui::Align2::LEFT_CENTER, format!("Your {year} in music"), egui::FontId::proportional(20.0), ui::TEXT);
-    p.text(egui::pos2(rect.left() + 72.0, rect.center().y + 14.0), egui::Align2::LEFT_CENTER, "Your top artists and months of the year", egui::FontId::proportional(13.0), TEXT_DIM);
-    ui::paint_icon(p, egui::pos2(rect.right() - 30.0, rect.center().y), icons::CARET_RIGHT, 18.0, TEXT_DIM, egui::FontFamily::Proportional);
-    resp
-}
 
 /// One artist of a Rewind list; returns it when clicked.
 fn rewind_artist_row(ui: &mut egui::Ui, textures: &Textures, rank: usize, artist: &Artist, streams: u64, want: &mut Vec<String>) -> Option<Artist> {

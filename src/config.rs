@@ -89,6 +89,8 @@ pub struct Settings {
     pub downloads_paused: bool,
     /// Told once that there is no tray icon on this desktop.
     pub no_tray_noted: bool,
+    /// The last year whose Rewind was opened (the settings button points to it until then).
+    pub rewind_seen: i32,
 
     pub eq: EqSettings,
     pub recent_searches: Vec<String>,
@@ -181,6 +183,7 @@ impl Default for Settings {
             download_min_free_gb: 2.0,
             downloads_paused: false,
             no_tray_noted: false,
+            rewind_seen: 0,
             eq: EqSettings::default(),
             recent_searches: Vec::new(),
             sidebar_expanded: false,
