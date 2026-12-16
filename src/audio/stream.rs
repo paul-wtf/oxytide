@@ -163,7 +163,10 @@ impl StreamReader {
 /// Wait until `ready` holds, the download failed, or it was stopped.
 fn wait(shared: &Shared, ready: impl Fn(&State) -> bool) -> io::Result<MutexGuard<'_, State>> {
     let mut state = shared.lock();
-    let mut waited = Duration::ZERO;
+    // stalled means no bytes for a while, however often the reader was woken meanwhile
+    let progress = |s: &State| (s.base, s.end(), s.done);
+    let mut seen = progress(&state);
+    let mut since = std::time::Instant::now();
     while !ready(&state) {
         if shared.cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
@@ -171,12 +174,14 @@ fn wait(shared: &Shared, ready: impl Fn(&State) -> bool) -> io::Result<MutexGuar
         if let Some(e) = &state.error {
             return Err(io::Error::other(e.clone()));
         }
-        if waited >= STALL {
+        if progress(&state) != seen {
+            seen = progress(&state);
+            since = std::time::Instant::now();
+        }
+        if since.elapsed() >= STALL {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "the stream stalled"));
         }
-        let step = Duration::from_millis(100);
-        state = shared.arrived.wait_timeout(state, step).unwrap_or_else(std::sync::PoisonError::into_inner).0;
-        waited += step;
+        state = shared.arrived.wait_timeout(state, Duration::from_millis(100)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
     }
     Ok(state)
 }
