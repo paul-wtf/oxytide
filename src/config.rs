@@ -51,6 +51,8 @@ pub struct Settings {
     pub lyric_offset_ms: i32,
     /// Lines far from the sung one are softly blurred.
     pub lyric_depth: bool,
+    /// How large the whole interface is drawn (1.0 = 100 %).
+    pub ui_scale: f32,
     /// How the next cover takes over in the full-screen player.
     pub cover_effect: crate::cover3d::CoverEffect,
     /// Serve the now-playing overlay page on localhost, and the port for it.
@@ -164,6 +166,7 @@ impl Default for Settings {
             fluid_backdrop: false,
             lyric_offset_ms: 0,
             lyric_depth: true,
+            ui_scale: 1.0,
             cover_effect: crate::cover3d::CoverEffect::default(),
             overlay: false,
             overlay_port: 7788,
@@ -256,9 +259,25 @@ impl Settings {
     }
 }
 
+/// The interface size that is used for `wanted`: between 50 and 200 %, 100 % for nonsense.
+pub fn ui_scale(wanted: f32) -> f32 {
+    if wanted.is_finite() { wanted.clamp(0.5, 2.0) } else { 1.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_interface_size_stays_usable() {
+        assert!((ui_scale(1.25) - 1.25).abs() < f32::EPSILON);
+        assert!((ui_scale(0.2) - 0.5).abs() < f32::EPSILON);
+        assert!((ui_scale(5.0) - 2.0).abs() < f32::EPSILON);
+        assert!((ui_scale(f32::NAN) - 1.0).abs() < f32::EPSILON);
+        // files written before the option existed open at 100 %
+        let s: Settings = serde_json::from_str(r#"{"volume": 0.5}"#).unwrap();
+        assert!((s.ui_scale - 1.0).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn a_damaged_file_is_kept_aside_and_saving_is_private() {

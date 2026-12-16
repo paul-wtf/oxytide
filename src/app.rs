@@ -2234,6 +2234,7 @@ impl App {
     /// A window was opened for this app.
     pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
         ui::apply_theme(&cc.egui_ctx);
+        cc.egui_ctx.set_zoom_factor(crate::config::ui_scale(self.cfg.ui_scale));
         self.egui_ctx = Some(cc.egui_ctx.clone());
         crate::wake::set_window(Some(cc.egui_ctx.clone()));
         self.system.set_window(cc);
@@ -4816,6 +4817,15 @@ impl eframe::App for App {
         #[cfg(debug_assertions)]
         self.debug_shot(ctx);
         self.sync_budget = 24;
+        // Ctrl + Plus / Minus / 0 change the size too: keep it for the next start
+        let zoom = crate::config::ui_scale(ctx.zoom_factor());
+        if (zoom - ctx.zoom_factor()).abs() > 0.001 {
+            ctx.set_zoom_factor(zoom);
+        }
+        if (zoom - self.cfg.ui_scale).abs() > 0.001 {
+            self.cfg.ui_scale = zoom;
+            self.touch();
+        }
         self.window_events(ctx);
         self.tick();
         self.prepare_hovered(ctx);
@@ -6471,6 +6481,10 @@ mod debug_shot {
             let started = *self.shot.started.get_or_insert_with(Instant::now);
             if !self.shot.prepared && started.elapsed() > Duration::from_secs(2) {
                 self.shot.prepared = true;
+                // `OXYTIDE_SHOT_SCALE=1.25`: the interface size
+                if let Some(scale) = std::env::var("OXYTIDE_SHOT_SCALE").ok().and_then(|v| v.parse().ok()) {
+                    ctx.set_zoom_factor(scale);
+                }
                 if let Some(q) = self.shot.search.clone() {
                     self.search_query = q;
                     self.perform_search(false);

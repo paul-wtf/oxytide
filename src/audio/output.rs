@@ -286,9 +286,9 @@ impl Output {
         // period can leave no headroom at a PipeWire quantum of 1024, stalling playback.
         #[cfg(target_os = "linux")]
         if let cpal::SupportedBufferSize::Range { min, max } = *supported.buffer_size() {
-            const PERIOD: u32 = 2048;
-            if (min..=max).contains(&PERIOD) {
-                let buffered = cpal::StreamConfig { buffer_size: cpal::BufferSize::Fixed(PERIOD), ..config };
+            let period = period_for(config.sample_rate);
+            if (min..=max).contains(&period) {
+                let buffered = cpal::StreamConfig { buffer_size: cpal::BufferSize::Fixed(period), ..config };
                 match Self::open_stream(device, &buffered, supported.sample_format(), volume, eq) {
                     Ok(out) => return Ok(out),
                     Err(e) => log::warn!("could not open buffered audio output, trying device defaults: {e:#}"),
@@ -401,6 +401,30 @@ pub fn device(name: &str) -> Result<cpal::Device> {
         None => None,
     };
     found.or_else(|| host.default_output_device()).ok_or_else(|| anyhow!("no output device found"))
+}
+
+/// The ALSA period to ask for: about 50 ms as a power of two, like rodio chose before 1.0,
+/// and never below the 2048 frames that keep up with `PipeWire` at 44.1 and 48 kHz.
+#[cfg(target_os = "linux")]
+fn period_for(rate: u32) -> u32 {
+    let n = (rate / 20).max(1);
+    let next = n.next_power_of_two();
+    let prev = next >> 1;
+    let nearest = if n - prev <= next - n { prev } else { next };
+    nearest.max(2048)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_period_holds_about_50_ms() {
+    assert_eq!(period_for(44_100), 2048);
+    assert_eq!(period_for(48_000), 2048);
+    assert_eq!(period_for(88_200), 4096);
+    assert_eq!(period_for(96_000), 4096);
+    assert_eq!(period_for(192_000), 8192);
+    // low rates keep the size that is known to work
+    assert_eq!(period_for(22_050), 2048);
+    assert_eq!(period_for(0), 2048);
 }
 
 /// Run against a virtual output with a 1024-frame `PipeWire` quantum and a second stream.

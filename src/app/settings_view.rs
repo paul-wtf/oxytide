@@ -380,6 +380,22 @@ impl App {
         page_header(ui, "Appearance", "Colours, covers and lyrics.");
         section(ui, "Theme", |ui| self.theme_settings(ui));
 
+        section(ui, "Size", |ui| {
+            const SCALES: [(f32, &str); 6] = [(0.8, "80 %"), (0.9, "90 %"), (1.0, "100 %"), (1.1, "110 %"), (1.25, "125 %"), (1.5, "150 %")];
+            let chosen = SCALES
+                .iter()
+                .enumerate()
+                .min_by(|a, b| (a.1 .0 - self.cfg.ui_scale).abs().total_cmp(&(b.1 .0 - self.cfg.ui_scale).abs()))
+                .map_or(2, |(i, _)| i);
+            let picked = row_below(ui, "Interface size", "Ctrl + Plus, Ctrl + Minus and Ctrl + 0 change it too.", |ui| {
+                ui::segmented(ui, egui::Id::new("ui_scale"), &SCALES.map(|(_, l)| l), chosen)
+            });
+            if let Some(i) = picked.filter(|i| (SCALES[*i].0 - self.cfg.ui_scale).abs() > 0.001) {
+                // the next frame takes it over and saves it
+                ui.ctx().set_zoom_factor(SCALES[i].0);
+            }
+        });
+
         section(ui, "Colours", |ui| {
             let mut v = self.cfg.theme_from_cover;
             if switch_row(ui, &mut v, "Match the interface to the cover",
