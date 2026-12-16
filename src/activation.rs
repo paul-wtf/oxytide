@@ -73,6 +73,30 @@ pub unsafe fn activate(surface: Surface, token: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Take a window that was closed to the tray off the screen.
+///
+/// On Wayland, winit takes a closed window down only on the next turn of its event loop, and
+/// that loop does not turn while the app waits in the tray: without this, the window stayed on
+/// the screen, frozen, until the desktop offered to end the "not responding" program. A surface
+/// without a buffer is not shown; winit destroys it when the window is opened again.
+///
+/// # Safety
+///
+/// `surface` must hold the handles of a window that eframe has closed and winit not yet taken
+/// down (between the return of `run_native` and the next one): its surface and connection are
+/// still alive then.
+pub unsafe fn unmap(surface: Surface) -> Result<(), String> {
+    // SAFETY: as in `activate`: the connection outlives this call and is not closed by it.
+    let backend = unsafe { Backend::from_foreign_display(surface.display.as_ptr().cast()) };
+    let conn = Connection::from_backend(backend);
+    // SAFETY: the caller promises the surface is still alive.
+    let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.surface.as_ptr().cast()) }.map_err(|e| e.to_string())?;
+    let wl_surface = WlSurface::from_id(&conn, id).map_err(|e| e.to_string())?;
+    wl_surface.attach(None, 0, 0);
+    wl_surface.commit();
+    conn.flush().map_err(|e| e.to_string())
+}
+
 /// The token this process was started with, if any (and only once: it is taken out of the
 /// environment's meaning by being used).
 pub fn startup_token() -> Option<String> {

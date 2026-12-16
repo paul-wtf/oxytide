@@ -154,7 +154,10 @@ fn main() -> eframe::Result<()> {
         }
         first = false;
         #[cfg(target_os = "linux")]
-        app.egl.release();
+        {
+            app.release_closed_window();
+            app.egl.release();
+        }
         // closed to the tray: play on without a window until it is wanted again
         if app.quitting() || !app.run_closed() {
             break;

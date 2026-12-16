@@ -265,6 +265,12 @@ pub struct App {
     /// The open window's Wayland surface, and a token to bring it to the front with.
     #[cfg(target_os = "linux")]
     surface: Option<crate::activation::Surface>,
+    /// The surface of the window just closed to the tray, until it is off the screen.
+    #[cfg(target_os = "linux")]
+    closed_surface: Option<crate::activation::Surface>,
+    /// The window had the focus at the last frame, and when it lost it.
+    was_focused: bool,
+    unfocused_at: Option<Instant>,
     #[cfg(target_os = "linux")]
     activation_token: Option<String>,
     /// The desktop has no tray for the icon.
@@ -499,6 +505,10 @@ impl App {
             prepared: std::collections::VecDeque::new(),
             #[cfg(target_os = "linux")]
             surface: None,
+            #[cfg(target_os = "linux")]
+            closed_surface: None,
+            was_focused: false,
+            unfocused_at: None,
             #[cfg(target_os = "linux")]
             activation_token: None,
             rewind: None,
@@ -2134,7 +2144,10 @@ impl App {
                 SysEvent::Show => self.show_window(),
                 SysEvent::ToggleWindow => {
                     let focused = self.egui_ctx.as_ref().is_some_and(|c| c.input(|i| i.viewport().focused.unwrap_or(true)));
-                    if self.window_hidden || !focused {
+                    // a click on the tray icon gives the panel the focus first (KDE): a window
+                    // that had it a moment ago was in front, and the click means "hide"
+                    let just_had = self.unfocused_at.is_some_and(|at| at.elapsed() < TRAY_CLICK_FOCUS);
+                    if self.window_hidden || !(focused || just_had) {
                         self.show_window();
                     } else {
                         self.hide_window();
@@ -2195,6 +2208,11 @@ impl App {
 
     /// The window's own events: a request to close it, and (Windows) the desktop showing it again.
     fn window_events(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused) == Some(true);
+        if self.was_focused && !focused {
+            self.unfocused_at = Some(Instant::now());
+        }
+        self.was_focused = focused;
         // a window we hid that has the focus again was brought back by the desktop itself
         if self.window_hidden && self.hidden_at.elapsed() > HIDE_SETTLE && ctx.input(|i| i.viewport().focused == Some(true)) {
             self.window_hidden = false;
@@ -2233,6 +2251,8 @@ impl App {
         self.window_wanted = false;
         self.window_hidden = false;
         self.closing_to_tray = false;
+        self.was_focused = false;
+        self.unfocused_at = None;
         self.frame_at = Instant::now();
     }
 
@@ -2240,7 +2260,10 @@ impl App {
     pub fn detach(&mut self) {
         #[cfg(target_os = "linux")]
         {
-            self.surface = None;
+            let surface = self.surface.take();
+            if self.closing_to_tray {
+                self.closed_surface = surface;
+            }
         }
         if !self.closing_to_tray {
             // closed in a way the app did not see coming: that ends it
@@ -2259,6 +2282,18 @@ impl App {
         self.remember_position();
         self.maybe_save();
         crate::fsx::trim_heap();
+    }
+
+    /// After the window was closed to the tray (`run_native` has returned): take it off the
+    /// screen (see `activation::unmap`).
+    #[cfg(target_os = "linux")]
+    pub fn release_closed_window(&mut self) {
+        let Some(surface) = self.closed_surface.take() else { return };
+        // SAFETY: called between the return of `run_native` and the next one, for the window
+        // that has just closed: winit has not taken its surface down yet.
+        if let Err(e) = unsafe { crate::activation::unmap(surface) } {
+            log::warn!("could not take the closed window off the screen: {e}");
+        }
     }
 
     /// Should the app end (instead of waiting in the tray)?
@@ -5953,6 +5988,8 @@ impl Textures {
 const FRAME_GAP: Duration = Duration::from_micros(6_900);
 /// Windows can hide a window and show it again as it was; elsewhere going to the tray closes it.
 const KEEP_HIDDEN_WINDOW: bool = cfg!(windows);
+/// How long after losing the focus a window still counts as in front for a click on the tray.
+const TRAY_CLICK_FOCUS: Duration = Duration::from_millis(800);
 /// Hiding takes the desktop a moment; until then a second click on "close" can still arrive.
 const HIDE_SETTLE: Duration = Duration::from_secs(2);
 
