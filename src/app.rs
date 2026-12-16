@@ -7122,7 +7122,9 @@ fn openable(target: &str) -> bool {
 
 pub(crate) fn open_url(url: &str) {
     if !openable(url) {
-        log::warn!("not opening {url:?}: only web pages and folders are opened");
+        // the scheme only: the rest of an address can carry tokens
+        let scheme = url.split_once(':').map_or("?", |(s, _)| s);
+        log::warn!("not opening a {scheme:?} address: only web pages and folders are opened");
         return;
     }
     #[cfg(target_os = "linux")]
