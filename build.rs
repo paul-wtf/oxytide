@@ -2,7 +2,7 @@
 //!
 //! * The exe gets its icon and file details (name, version) as resources, so Explorer, the
 //!   taskbar and the Start menu show the Oxytide icon and name.
-//! * The build contains C++ code (the OpenH264 decoder). By default the linker takes the C++
+//! * The build contains C++ code (the `OpenH264` decoder). By default the linker takes the C++
 //!   runtime from `libstdc++-6.dll`, which then has to sit next to the exe. Offer it a directory
 //!   that only holds the static `libstdc++.a`, so the runtime is linked into the exe.
 
@@ -29,7 +29,7 @@ fn resources(out: &Path) {
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let mut parts: Vec<u32> = version.split(['.', '-']).take(3).map(|p| p.parse().unwrap_or(0)).collect();
     parts.resize(4, 0);
-    let numbers = parts.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+    let numbers = parts.iter().map(std::string::ToString::to_string).collect::<Vec<_>>().join(",");
     // windres reads C strings: forward slashes need no escaping
     let icon_path = icon.to_string_lossy().replace('\\', "/");
     let rc = format!(
