@@ -768,6 +768,12 @@ pub fn paint_current_row(painter: &egui::Painter, rect: Rect) {
     );
 }
 
+/// The wheel's movement as egui's own step would give it, whatever the scroll speed is set to:
+/// for controls that turn by the wheel instead of scrolling.
+pub fn wheel_turn(ctx: &egui::Context, points: f32) -> f32 {
+    points * crate::config::WHEEL_STEP / ctx.options(|o| o.line_scroll_speed).max(1.0)
+}
+
 pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
@@ -1208,6 +1214,20 @@ pub fn heart_button(ui: &mut Ui, liked: bool, size: f32, enabled: bool) -> Respo
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+
+    #[test]
+    fn a_wheel_notch_scrolls_by_the_setting_and_turns_controls_as_before() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.line_scroll_speed = crate::config::wheel_step(3.0));
+        let notch = egui::RawInput {
+            events: vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, -1.0), modifiers: egui::Modifiers::NONE }],
+            ..Default::default()
+        };
+        let mut scrolled = 0.0;
+        let _ = ctx.run(notch, |ctx| scrolled = ctx.input(|i| i.raw_scroll_delta.y));
+        assert!((scrolled + 120.0).abs() < 1e-3, "{scrolled}");
+        assert!((wheel_turn(&ctx, scrolled) + 40.0).abs() < 1e-3);
+    }
 
     fn flat(c: Color32) -> [Color32; 3] {
         [c, c, c]

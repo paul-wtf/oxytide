@@ -267,6 +267,7 @@ impl App {
             if node.hovered() && take_scroll {
                 let scroll = ui.input_mut(|inp| std::mem::take(&mut inp.smooth_scroll_delta.y));
                 if scroll != 0.0 {
+                    let scroll = crate::ui::wheel_turn(ui.ctx(), scroll);
                     let b = &mut self.cfg.eq.bands[i];
                     b.q = (b.q * (1.0 + scroll * 0.004)).clamp(MIN_Q, MAX_Q);
                     self.eq_selected = i;
@@ -482,7 +483,7 @@ fn fader(
     if resp.hovered() {
         let scroll = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
         if scroll != 0.0 {
-            new += scroll * 0.02;
+            new += crate::ui::wheel_turn(ui.ctx(), scroll) * 0.02;
         }
     }
     new = ((new * 10.0).round() / 10.0).clamp(-range, range);

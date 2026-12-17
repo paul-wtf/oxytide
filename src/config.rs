@@ -53,6 +53,8 @@ pub struct Settings {
     pub lyric_depth: bool,
     /// How large the whole interface is drawn (1.0 = 100 %).
     pub ui_scale: f32,
+    /// How far a notch of the mouse wheel scrolls, against egui's own step (1.0).
+    pub scroll_speed: f32,
     /// Scrobbling to Last.fm: the account name and its session key (a secret; empty: off).
     pub lastfm_user: String,
     pub lastfm_session: String,
@@ -213,6 +215,7 @@ impl Default for Settings {
             lyric_offset_ms: 0,
             lyric_depth: true,
             ui_scale: 1.0,
+            scroll_speed: 2.0,
             lastfm_user: String::new(),
             lastfm_session: String::new(),
             listenbrainz_user: String::new(),
@@ -329,6 +332,14 @@ pub fn ui_scale(wanted: f32) -> f32 {
     if wanted.is_finite() { wanted.clamp(0.5, 2.0) } else { 1.0 }
 }
 
+/// egui's own step for a notch of the mouse wheel, in points.
+pub const WHEEL_STEP: f32 = 40.0;
+
+/// How far a notch of the mouse wheel scrolls (in points) at the speed `wanted`.
+pub fn wheel_step(wanted: f32) -> f32 {
+    WHEEL_STEP * if wanted.is_finite() { wanted.clamp(0.5, 5.0) } else { 2.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +353,17 @@ mod tests {
         // files written before the option existed open at 100 %
         let s: Settings = serde_json::from_str(r#"{"volume": 0.5}"#).unwrap();
         assert!((s.ui_scale - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_further_than_eguis_own_step_and_stays_sane() {
+        // files written before the option existed scroll at the new speed
+        let s: Settings = serde_json::from_str(r#"{"volume": 0.5}"#).unwrap();
+        assert!((wheel_step(s.scroll_speed) - 80.0).abs() < f32::EPSILON);
+        assert!((wheel_step(1.0) - WHEEL_STEP).abs() < f32::EPSILON);
+        assert!((wheel_step(0.0) - 20.0).abs() < f32::EPSILON);
+        assert!((wheel_step(99.0) - 200.0).abs() < f32::EPSILON);
+        assert!((wheel_step(f32::NAN) - 80.0).abs() < f32::EPSILON);
     }
 
     #[test]

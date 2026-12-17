@@ -2303,6 +2303,8 @@ impl App {
     pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
         ui::apply_theme(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(crate::config::ui_scale(self.cfg.ui_scale));
+        let step = crate::config::wheel_step(self.cfg.scroll_speed);
+        cc.egui_ctx.options_mut(|o| o.line_scroll_speed = step);
         self.egui_ctx = Some(cc.egui_ctx.clone());
         crate::wake::set_window(Some(cc.egui_ctx.clone()));
         self.system.set_window(cc);

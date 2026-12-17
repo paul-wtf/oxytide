@@ -487,6 +487,24 @@ impl App {
             }
         });
 
+        section(ui, "Mouse wheel", |ui| {
+            const SPEEDS: [(f32, &str); 4] = [(1.0, "Slow"), (2.0, "Normal"), (3.0, "Fast"), (4.0, "Very fast")];
+            let chosen = SPEEDS
+                .iter()
+                .enumerate()
+                .min_by(|a, b| (a.1 .0 - self.cfg.scroll_speed).abs().total_cmp(&(b.1 .0 - self.cfg.scroll_speed).abs()))
+                .map_or(1, |(i, _)| i);
+            let picked = row_below(ui, "Scroll speed", "How far one notch of the wheel scrolls. Touchpads are not affected.", |ui| {
+                ui::segmented(ui, egui::Id::new("scroll_speed"), &SPEEDS.map(|(_, l)| l), chosen)
+            });
+            if let Some(i) = picked.filter(|i| (SPEEDS[*i].0 - self.cfg.scroll_speed).abs() > 0.001) {
+                self.cfg.scroll_speed = SPEEDS[i].0;
+                let step = crate::config::wheel_step(self.cfg.scroll_speed);
+                ui.ctx().options_mut(|o| o.line_scroll_speed = step);
+                self.touch();
+            }
+        });
+
         section(ui, "WinAMP", |ui| {
             let switch = row(ui, "WinAMP look", "Main window, equalizer and playlist as in WinAMP 2, with classic skins (.wsz). Right-click it for its menu; Eject or \u{201c}Oxytide view\u{201d} comes back here.", |ui| {
                 action_button(ui, icons::LIGHTNING, "Switch", true)
