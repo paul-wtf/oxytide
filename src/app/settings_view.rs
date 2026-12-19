@@ -215,6 +215,12 @@ impl App {
                 self.audio.send(AudioCmd::SetTransition(self.cfg.transition()));
                 self.touch();
             }
+            divider(ui);
+            let mut on = self.cfg.autoplay_radio;
+            if switch_row(ui, &mut on, "Autoplay", "When the queue runs out, similar songs keep playing (TIDAL's radio of the last song). Not while repeat is on.") {
+                self.cfg.autoplay_radio = on;
+                self.touch();
+            }
         });
     }
 

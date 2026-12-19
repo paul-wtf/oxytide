@@ -373,6 +373,9 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                 let tracks = pick_tracks(&track_id.to_string(), 20);
                 let _ = ev.send(Ev::Radio { track_id, tracks });
             }
+            Cmd::RemoveFromPlaylist { title, .. } => {
+                let _ = ev.send(Ev::Info(format!("Removed from “{title}”")));
+            }
             Cmd::AlbumInfo { id } => {
                 let meta = catalog().albums.iter().find(|a| a.id == id).map(|a| crate::presence::AlbumMeta {
                     kind: a.kind.clone(),

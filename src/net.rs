@@ -36,6 +36,13 @@ pub enum Cmd {
         title: String,
         track_id: u64,
     },
+    /// Take a song out of an own playlist: the `occurrence`-th time it is in there (from 0).
+    RemoveFromPlaylist {
+        uuid: String,
+        title: String,
+        track_id: u64,
+        occurrence: usize,
+    },
     /// Change title, description and (optionally) the cover image of an own playlist.
     EditPlaylist {
         uuid: String,
@@ -404,6 +411,27 @@ async fn worker(
                         let _ = ev.send(Ev::Info(format!("Already in “{title}”")));
                     }
                     Err(e) => send_error(&ev, &e),
+                }
+            }
+            Cmd::RemoveFromPlaylist { uuid, title, track_id, occurrence } => {
+                match client.remove_from_playlist(&uuid, track_id, occurrence).await {
+                    Ok(true) => {
+                        let _ = ev.send(Ev::Info(format!("Removed from “{title}”")));
+                    }
+                    Ok(false) => {
+                        let _ = ev.send(Ev::Info(format!("It was no longer in “{title}”")));
+                    }
+                    Err(e) => send_error(&ev, &e),
+                }
+                // the app took it out already: the real list from TIDAL puts that right if need be
+                if let Ok(tracks) = client.collection_tracks(&uuid).await {
+                    send_tracks(&ev, uuid, tracks);
+                }
+                if let Some(id) = client.user_id {
+                    if let Ok(list) = client.user_playlists(id).await {
+                        crate::cache::write("playlists", &list);
+                        let _ = ev.send(Ev::Playlists(list));
+                    }
                 }
             }
             Cmd::EditPlaylist { uuid, title, description, cover, remove_cover } => {

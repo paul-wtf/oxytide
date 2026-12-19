@@ -22,6 +22,8 @@ pub struct Settings {
     pub output_device: String,
     pub shuffle: bool,
     pub repeat: RepeatMode,
+    /// When the queue runs out, TIDAL's radio of the last song keeps the music going.
+    pub autoplay_radio: bool,
     pub discord: bool,
     /// Keep the song in Discord while it is paused (without the running clock).
     pub discord_when_paused: bool,
@@ -199,6 +201,7 @@ impl Default for Settings {
             output_device: String::new(),
             shuffle: false,
             repeat: RepeatMode::Off,
+            autoplay_radio: true,
             discord: true,
             discord_when_paused: false,
             discord_format: crate::presence::DiscordFormat::default(),

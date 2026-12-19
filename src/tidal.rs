@@ -643,6 +643,35 @@ impl TidalClient {
         Ok(added)
     }
 
+    /// Take a track out of one of the user's playlists. The same track can be in there more
+    /// than once: `occurrence` says which of them (0 = the first). Returns false if it was not
+    /// in there (any more).
+    pub async fn remove_from_playlist(&mut self, uuid: &str, track_id: u64, occurrence: usize) -> Result<bool> {
+        let cc = self.country_code.clone();
+        // the tag first: should the playlist change meanwhile, TIDAL refuses the removal
+        let etag = self.playlist_etag(uuid).await?;
+        let mut seen = 0usize;
+        let mut offset = 0usize;
+        let index = loop {
+            let offset_s = offset.to_string();
+            let value = self
+                .get_value(&format!("{API_URL}/playlists/{uuid}/items"), &[("countryCode", &cc), ("limit", "100"), ("offset", &offset_s)])
+                .await?;
+            let items = value.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+            if let Some(k) = find_item(&items, track_id, occurrence, &mut seen) {
+                break offset + k;
+            }
+            let total = value.get("totalNumberOfItems").and_then(Value::as_u64).unwrap_or(0);
+            offset += items.len();
+            if items.is_empty() || offset as u64 >= total {
+                return Ok(false);
+            }
+        };
+        self.write(reqwest::Method::DELETE, &format!("{API_URL}/playlists/{uuid}/items/{index}?countryCode={cc}"), &[], Some(&etag))
+            .await?;
+        Ok(true)
+    }
+
     pub async fn session_info(&mut self) -> Result<(u64, String)> {
         let value = self.get_value(&format!("{API_URL}/sessions"), &[]).await?;
         let user_id = value
@@ -1354,6 +1383,21 @@ fn parse_playlist(value: &Value) -> Option<Playlist> {
     Some(playlist)
 }
 
+/// Where the `occurrence`-th entry of `track_id` stands in a page of playlist items, counting on
+/// from the `seen` ones in earlier pages (which this page's add to). Only entries that are shown
+/// as songs count, the same ones the app numbers.
+fn find_item(items: &[Value], track_id: u64, occurrence: usize, seen: &mut usize) -> Option<usize> {
+    for (k, entry) in items.iter().enumerate() {
+        if parse_playlist_item(entry).is_some_and(|t| t.id == track_id) {
+            if *seen == occurrence {
+                return Some(k);
+            }
+            *seen += 1;
+        }
+    }
+    None
+}
+
 fn parse_playlist_item(entry: &Value) -> Option<Track> {
     let mut inner = entry.get("item")?.clone();
     if inner.get("duration").is_none_or(Value::is_null) {
@@ -1494,6 +1538,39 @@ mod live {
         });
     }
 
+    /// Creates a throw-away playlist with three liked songs, takes the middle one out, checks
+    /// what is left and deletes the playlist: `cargo test live_playlist_remove -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the network and a TIDAL sign-in"]
+    fn live_playlist_remove() {
+        let cfg = crate::config::Settings::load();
+        let tokens = Tokens { access_token: cfg.access_token.clone(), refresh_token: cfg.refresh_token.clone(), user_id: cfg.user_id, ..Default::default() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut c = TidalClient::new(cfg.country_code.clone()).unwrap();
+            c.set_tokens(&tokens);
+            let liked = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap();
+            let ids: Vec<u64> = liked.iter().map(|t| t.id).take(3).collect();
+            assert_eq!(ids.len(), 3, "needs three liked songs");
+            let uuid = c.create_playlist("oxytide api test (deleted right away)").await.unwrap();
+            let result = async {
+                c.add_tracks(&uuid, &ids).await?;
+                let before: Vec<u64> = c.playlist_tracks(&uuid).await?.iter().map(|t| t.id).collect();
+                println!("in it: {before:?}");
+                let removed = c.remove_from_playlist(&uuid, ids[1], 0).await?;
+                let after: Vec<u64> = c.playlist_tracks(&uuid).await?.iter().map(|t| t.id).collect();
+                println!("removed {removed}, left: {after:?}");
+                let again = c.remove_from_playlist(&uuid, ids[1], 0).await?;
+                anyhow::ensure!(before == ids && removed && after == [ids[0], ids[2]] && !again, "unexpected result");
+                anyhow::Ok(())
+            }
+            .await;
+            c.delete_playlist(&uuid).await.unwrap();
+            println!("deleted the test playlist");
+            result.unwrap();
+        });
+    }
+
     /// Which artist pages show the same release more than once?
     /// `cargo test live_artist_dupes -- --ignored --nocapture`.
     /// `cargo test live_hires -- --ignored --nocapture`: finds a hi-res track among the favourites,
@@ -1609,8 +1686,26 @@ mod live {
 
 #[cfg(test)]
 mod history_tests {
-    use super::parse_history_mix;
+    use super::{find_item, parse_history_mix};
     use serde_json::json;
+
+    #[test]
+    fn the_song_to_take_out_is_found_also_when_it_is_in_a_playlist_twice() {
+        let song = |id: u64| json!({"type": "track", "item": {"id": id, "title": "t", "duration": 1}});
+        let first = [song(1), song(7), json!({"type": "video", "item": "nothing to show"}), song(7)];
+        let second = [song(3), song(7)];
+        let mut seen = 0;
+        assert_eq!(find_item(&first, 7, 0, &mut seen), Some(1));
+        let mut seen = 0;
+        assert_eq!(find_item(&first, 7, 1, &mut seen), Some(3));
+        // the third one is on the next page
+        let mut seen = 0;
+        assert_eq!(find_item(&first, 7, 2, &mut seen), None);
+        assert_eq!(seen, 2);
+        assert_eq!(find_item(&second, 7, 2, &mut seen), Some(1));
+        let mut seen = 0;
+        assert_eq!(find_item(&first, 99, 0, &mut seen), None);
+    }
 
     #[test]
     fn listening_history_mixes_become_playlists() {
