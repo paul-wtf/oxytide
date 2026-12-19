@@ -413,6 +413,11 @@ impl TidalClient {
 
     /// The playlist's `ETag`, which TIDAL requires for every edit.
     async fn playlist_etag(&mut self, uuid: &str) -> Result<String> {
+        Ok(self.playlist_state(uuid).await?.0)
+    }
+
+    /// The playlist's `ETag` and how many entries it has (songs and videos), read together.
+    async fn playlist_state(&mut self, uuid: &str) -> Result<(String, Option<usize>)> {
         let cc = self.country_code.clone();
         let mut refreshed = false;
         loop {
@@ -432,12 +437,14 @@ impl TidalClient {
             if !resp.status().is_success() {
                 return Err(anyhow!("Could not read playlist ({})", resp.status()));
             }
-            return resp
+            let etag = resp
                 .headers()
                 .get("etag")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
-                .ok_or_else(|| anyhow!("no ETag from TIDAL"));
+                .ok_or_else(|| anyhow!("no ETag from TIDAL"))?;
+            let entries = resp.json::<Value>().await.ok().as_ref().and_then(entry_count);
+            return Ok((etag, entries));
         }
     }
 
@@ -623,7 +630,18 @@ impl TidalClient {
     /// already in there.
     pub async fn add_to_playlist(&mut self, uuid: &str, track_id: u64) -> Result<bool> {
         let cc = self.country_code.clone();
-        let etag = self.playlist_etag(uuid).await?;
+        let (etag, entries) = self.playlist_state(uuid).await?;
+        let end = match entries {
+            Some(n) => n,
+            // the playlist did not say: its list of entries does
+            None => self
+                .get_value(&format!("{API_URL}/playlists/{uuid}/items"), &[("countryCode", &cc), ("limit", "1")])
+                .await?
+                .get("totalNumberOfItems")
+                .and_then(Value::as_u64)
+                .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+        };
+        // at the end, after the songs already in there (TIDAL puts it where `toIndex` says)
         let body = self
             .write(
                 reqwest::Method::POST,
@@ -631,7 +649,7 @@ impl TidalClient {
                 &[
                     ("trackIds", &track_id.to_string()),
                     ("onDupes", "SKIP"),
-                    ("toIndex", "0"),
+                    ("toIndex", &end.to_string()),
                 ],
                 Some(&etag),
             )
@@ -1383,6 +1401,12 @@ fn parse_playlist(value: &Value) -> Option<Playlist> {
     Some(playlist)
 }
 
+/// How many entries (songs and videos) a playlist has, from its description.
+fn entry_count(playlist: &Value) -> Option<usize> {
+    let count = |key: &str| playlist.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+    Some(count("numberOfTracks")? + count("numberOfVideos").unwrap_or(0))
+}
+
 /// Where the `occurrence`-th entry of `track_id` stands in a page of playlist items, counting on
 /// from the `seen` ones in earlier pages (which this page's add to). Only entries that are shown
 /// as songs count, the same ones the app numbers.
@@ -1538,8 +1562,9 @@ mod live {
         });
     }
 
-    /// Creates a throw-away playlist with three liked songs, takes the middle one out, checks
-    /// what is left and deletes the playlist: `cargo test live_playlist_remove -- --ignored --nocapture`.
+    /// Creates a throw-away playlist with three liked songs, takes the middle one out, adds it
+    /// again (at the end), checks each step and deletes the playlist:
+    /// `cargo test live_playlist_remove -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs the network and a TIDAL sign-in"]
     fn live_playlist_remove() {
@@ -1561,7 +1586,12 @@ mod live {
                 let after: Vec<u64> = c.playlist_tracks(&uuid).await?.iter().map(|t| t.id).collect();
                 println!("removed {removed}, left: {after:?}");
                 let again = c.remove_from_playlist(&uuid, ids[1], 0).await?;
+                // a song added later goes at the end
+                let added = c.add_to_playlist(&uuid, ids[1]).await?;
+                let last: Vec<u64> = c.playlist_tracks(&uuid).await?.iter().map(|t| t.id).collect();
+                println!("added {added}, now: {last:?}");
                 anyhow::ensure!(before == ids && removed && after == [ids[0], ids[2]] && !again, "unexpected result");
+                anyhow::ensure!(added && last == [ids[0], ids[2], ids[1]], "not added at the end");
                 anyhow::Ok(())
             }
             .await;
@@ -1686,8 +1716,15 @@ mod live {
 
 #[cfg(test)]
 mod history_tests {
-    use super::{find_item, parse_history_mix};
+    use super::{entry_count, find_item, parse_history_mix};
     use serde_json::json;
+
+    #[test]
+    fn a_new_song_goes_after_every_entry_of_the_playlist() {
+        assert_eq!(entry_count(&json!({"uuid": "x", "numberOfTracks": 12, "numberOfVideos": 2})), Some(14));
+        assert_eq!(entry_count(&json!({"numberOfTracks": 0})), Some(0));
+        assert_eq!(entry_count(&json!({"title": "no counts"})), None);
+    }
 
     #[test]
     fn the_song_to_take_out_is_found_also_when_it_is_in_a_playlist_twice() {
