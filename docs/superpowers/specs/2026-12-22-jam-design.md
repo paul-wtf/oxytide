@@ -601,3 +601,20 @@ Ergänzungen zur Liste oben:
   dahin Stille aus.
 - Ob Raumzustand und Ops in `jam-proto` oder nur im Client liegen.
 - Die Aufteilung in Commits und Zwischenschritte.
+
+## Abweichungen in der Umsetzung
+
+- Rahmen höchstens 1 MiB statt 64 KiB: ein Schnappschuss mit voller Queue
+  (1000 Einträge) passt so in einen Rahmen, auch unkomprimiert.
+- `READY_SECS` 0,5 s statt 2 s: der Start wartet ohnehin, bis alle bereit
+  sind; 0,5 s reichen für einen Start ohne Aussetzer und kosten weniger
+  Wartezeit beim Songwechsel.
+- Vorlauf: größte Latenz plus 250 ms statt 30 ms, höchstens 1 s: das `Start`
+  muss erst durch den Relay und vom Client umgesetzt sein, bevor die Ausgabe
+  ihren Puffer nimmt; mit 30 ms begann der Ersteller messbar zu spät.
+- Neue Op `Length { entry, ms }`: ein per Gapless erreichter Song hat kein
+  `Ready`, also keine genaue Länge; das erste Mitglied, das sie kennt, meldet
+  sie einmal.
+- Abweichung unter 80 ms wird nicht nachgezogen, auch nicht per Seek:
+  gemessen liegt sie nach jedem Start unter 1 ms; Quarzdrift zwischen zwei
+  Rechnern wird erst ab 80 ms korrigiert (mit kurzem Aussetzer).

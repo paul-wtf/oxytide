@@ -162,6 +162,20 @@ pub(super) fn invitation(code: &Code, server: Option<&str>) -> String {
     }
 }
 
+/// What an action is, for the debug log: no song and nothing of an op.
+fn summary(action: &Action) -> String {
+    match action {
+        Action::Load { pos, .. } => format!("load at {pos:.3} s"),
+        Action::Preload { .. } => "preload".into(),
+        Action::ClearPreload => "clear the preload".into(),
+        Action::StartAt { pos, .. } => format!("start at {pos:.3} s"),
+        Action::Pause => "pause".into(),
+        Action::Seek { pos } => format!("seek to {pos:.3} s"),
+        Action::Report(_) => "report".into(),
+        Action::Silence => "silence".into(),
+    }
+}
+
 /// At most `max` characters of `text`.
 pub(super) fn clip_chars(text: &mut String, max: usize) {
     if let Some((cut, _)) = text.char_indices().nth(max) {
@@ -453,7 +467,8 @@ impl App {
             let n = STEP.load(Ordering::Relaxed);
             if let Some((at, act)) = steps.get(n).copied().filter(|(at, _)| since.elapsed().as_secs_f64() >= *at) {
                 STEP.store(n + 1, Ordering::Relaxed);
-                log::debug!("jam script at {at} s: {act}");
+                // (only what is done: a name or code after `=` stays out of the log)
+                log::debug!("jam script at {at} s: {}", act.split('=').next().unwrap_or_default());
                 match act.split_once('=') {
                     Some(("seek", pos)) => self.seek(pos.parse().unwrap_or(0.0)),
                     Some(("kick", name)) => {
@@ -660,7 +675,7 @@ impl App {
     }
 
     fn jam_act(&mut self, action: Action) {
-        log::debug!("jam: {action:?}");
+        log::debug!("jam: {}", summary(&action));
         let offset = self.cfg.jam_offset_ms();
         match action {
             Action::Load { track, pos } => {
@@ -784,6 +799,15 @@ impl App {
 mod tests {
     use super::*;
     use crate::jam::room::Entry;
+
+    #[test]
+    fn the_log_says_what_is_done_but_not_with_what() {
+        let track = Track { title: "A Very Private Song".into(), ..Track::default() };
+        let load = summary(&Action::Load { track: Box::new(track), pos: 12.5 });
+        assert_eq!(load, "load at 12.500 s");
+        let report = summary(&Action::Report(Op::Length { entry: ([1; 8], 1), ms: 1000 }));
+        assert_eq!(report, "report");
+    }
 
     #[test]
     fn an_empty_server_means_the_local_network() {
