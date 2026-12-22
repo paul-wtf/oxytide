@@ -25,6 +25,14 @@ const RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// Position jumps smaller than this are not worth an update.
 const DRIFT_SECS: i64 = 2;
 
+/// A jam, shown as a Discord party: Discord adds "(2 of 16)" to the status. The id is derived from
+/// the jam's code (see `Code::party_id`) and gives the code away to no one.
+#[derive(Clone, PartialEq, Debug)]
+pub struct JamParty {
+    pub id: String,
+    pub people: usize,
+}
+
 pub enum DiscordCmd {
     Connect,
     Disconnect,
@@ -49,6 +57,8 @@ pub enum DiscordCmd {
     KeepWhenPaused(bool),
     /// A new song is announced but its details are still on their way: change nothing yet.
     Hold(bool),
+    /// In a jam (with whom), or not any more.
+    Party(Option<JamParty>),
     Clear,
 }
 
@@ -72,6 +82,7 @@ struct Now {
     hold: bool,
     /// Epoch second at which position 0 of the track was (or would be) reached.
     start_epoch: i64,
+    party: Option<JamParty>,
 }
 
 impl Now {
@@ -86,6 +97,7 @@ struct Shown {
     format: DiscordFormat,
     start_epoch: i64,
     playing: bool,
+    party: Option<JamParty>,
     at: Instant,
 }
 
@@ -219,6 +231,9 @@ impl Worker {
             DiscordCmd::Hold(hold) => {
                 self.now.hold = hold;
             }
+            DiscordCmd::Party(party) => {
+                self.now.party = party;
+            }
             DiscordCmd::Clear => {
                 self.now.track = Track::default();
             }
@@ -278,6 +293,7 @@ impl Worker {
                 shown.track != self.now.track
                     || shown.format != self.now.format
                     || shown.playing != self.now.playing
+                    || shown.party != self.now.party
                     || (self.now.playing && (shown.start_epoch - self.now.start_epoch).abs() > DRIFT_SECS)
             }
         }
@@ -332,6 +348,7 @@ impl Worker {
             format: self.now.format.clone(),
             start_epoch: self.now.start_epoch,
             playing: self.now.playing,
+            party: self.now.party.clone(),
             at: Instant::now(),
         });
         true
@@ -393,6 +410,13 @@ fn build_activity(now: &Now) -> activity::Activity<'static> {
         // Discord allows 32 characters on a button
         let label: String = text(&f.button_label, "Listen on TIDAL").chars().take(32).collect();
         act = act.buttons(vec![activity::Button::new(fit(&label), t.url.clone())]);
+    }
+
+    if let Some(party) = &now.party {
+        // what a jam holds by default (a server may allow more); never fewer than are in it
+        let room = jam_proto::relay::Limits::default().max_members.max(party.people);
+        let size = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+        act = act.party(activity::Party::new().id(party.id.clone()).size([size(party.people), size(room)]));
     }
     act
 }
@@ -462,6 +486,28 @@ mod tests {
         w.apply(DiscordCmd::SetTrack { info: t.info, art_url: t.art_url, artist_url: "https://example.invalid/b.jpg".into(), url: t.url });
         assert_eq!(w.now.start_epoch, 1_000_000);
         assert_eq!(w.now.track.artist_url, "https://example.invalid/b.jpg");
+    }
+
+    #[test]
+    fn a_jam_shows_as_a_party_with_its_size() {
+        let mut n = now(true);
+        assert!(json(&n).get("party").is_none(), "no jam, no party");
+        n.party = Some(JamParty { id: "ab12".into(), people: 3 });
+        let v = json(&n);
+        assert_eq!(v["party"]["id"], "ab12");
+        assert_eq!(v["party"]["size"], serde_json::json!([3, 16]));
+        n.party = Some(JamParty { id: "ab12".into(), people: 20 });
+        assert_eq!(json(&n)["party"]["size"], serde_json::json!([20, 20]), "never more people than room");
+    }
+
+    #[test]
+    fn a_change_in_the_party_is_published() {
+        let mut w = Worker::new(true);
+        w.now = now(true);
+        w.shown = Some(Shown { track: w.now.track.clone(), format: w.now.format.clone(), start_epoch: w.now.start_epoch, playing: true, party: None, at: Instant::now() });
+        assert!(!w.needs_update());
+        w.apply(DiscordCmd::Party(Some(JamParty { id: "ab12".into(), people: 2 })));
+        assert!(w.needs_update());
     }
 
     #[test]

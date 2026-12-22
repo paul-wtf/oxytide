@@ -394,6 +394,8 @@ pub struct App {
     /// A jam being opened or joined (and whether this app opens it), and the jam once it is on.
     jam_pending: Option<jam::Pending>,
     jam: Option<Box<jam::JamState>>,
+    /// The jam (code, people) the Discord status was last told of.
+    discord_party: Option<(crate::jam::code::Code, usize)>,
     /// The queue panel shows the jam instead of the queue.
     jam_tab: bool,
     /// How long the output takes to play what it is given (ms), as the engine last said.
@@ -627,6 +629,7 @@ impl App {
             preload: None,
             preload_retry: None,
             jam_pending: None,
+            discord_party: None,
             jam_tab: false,
             jam: None,
             out_latency_ms: 0,
@@ -2619,6 +2622,7 @@ impl App {
         #[cfg(debug_assertions)]
         self.jam_hook();
         self.handle_jam_events();
+        self.jam_discord();
         self.jam_follow();
         self.handle_scrobbling();
         self.handle_system();

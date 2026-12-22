@@ -81,6 +81,18 @@ impl Code {
         key
     }
 
+    /// What Discord groups the jam's members by (32 hex digits); it cannot be turned back into
+    /// the code or the room's id.
+    pub fn party_id(&self) -> String {
+        let mut id = [0u8; 16];
+        self.expand(b"oxytide-jam/1 discord party", &mut id);
+        id.iter().fold(String::with_capacity(32), |mut hex, b| {
+            use std::fmt::Write;
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
+    }
+
     /// The code as bytes, to hand on sealed to members after a kick.
     pub fn to_bytes(&self) -> [u8; 10] {
         self.0
@@ -129,6 +141,18 @@ mod tests {
         assert_eq!(c.display(), "0000-0000-0000-0000");
         assert_eq!(hex(&c.room_id()), ROOM_ID_OF_ZERO);
         assert_eq!(hex(&c.room_key()), ROOM_KEY_OF_ZERO);
+    }
+
+    #[test]
+    fn the_party_id_is_the_same_for_everyone_and_gives_nothing_away() {
+        let c = Code::random().unwrap();
+        let id = c.party_id();
+        assert_eq!(id, c.clone().party_id());
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(id, hex(&c.room_id()), "not what the relay knows the room by");
+        assert!(!id.to_uppercase().contains(&c.display().replace('-', "")[..8]));
+        assert_ne!(id, Code::random().unwrap().party_id());
     }
 
     #[test]

@@ -186,6 +186,12 @@ pub(super) fn read_invitation(text: &str) -> Option<(Code, Option<String>)> {
     Some((Code::parse(code.trim())?, server))
 }
 
+/// Whether Discord has to hear of the jam again: it began, ended, got a new code or someone came
+/// or went.
+fn party_news(told: Option<&(Code, usize)>, now: Option<(&Code, usize)>) -> bool {
+    told.map(|(code, people)| (code, *people)) != now
+}
+
 /// At most `max` characters of `text`.
 pub(super) fn clip_chars(text: &mut String, max: usize) {
     if let Some((cut, _)) = text.char_indices().nth(max) {
@@ -575,6 +581,18 @@ impl App {
         }
     }
 
+    /// Shows the jam in the Discord status as a party ("(2 of 16)"), or no more once it is over.
+    pub(super) fn jam_discord(&mut self) {
+        let people = self.jam_people();
+        let now = self.jam.as_ref().zip(people).map(|(s, n)| (&s.code, n));
+        if !party_news(self.discord_party.as_ref(), now) {
+            return;
+        }
+        let party = now.map(|(code, people)| crate::discord::JamParty { id: code.party_id(), people });
+        self.discord_party = now.map(|(code, people)| (code.clone(), people));
+        self.discord.send(crate::discord::DiscordCmd::Party(party));
+    }
+
     fn jam_opened(&mut self, jam: Jam, code: Code, server: Option<String>, me: SenderId, opening: bool) {
         let saved = SavedQueue::of(self);
         // songs follow each other without a gap: a crossfade would start them apart
@@ -834,6 +852,17 @@ mod tests {
         assert_eq!((c, server), (code.clone(), None));
         assert!(read_invitation(&code.display()).is_none(), "a bare code is not an invitation");
         assert!(read_invitation("Oxytide jam: nonsense").is_none());
+    }
+
+    #[test]
+    fn discord_hears_of_a_jam_only_when_it_changes() {
+        let code = Code::from_bytes([7; 10]);
+        assert!(!party_news(None, None));
+        assert!(party_news(None, Some((&code, 1))), "a jam begins");
+        assert!(!party_news(Some(&(code.clone(), 1)), Some((&code, 1))));
+        assert!(party_news(Some(&(code.clone(), 1)), Some((&code, 2))), "someone came");
+        assert!(party_news(Some(&(code.clone(), 2)), Some((&Code::from_bytes([8; 10]), 2))), "a new code");
+        assert!(party_news(Some(&(code.clone(), 2)), None), "the jam is over");
     }
 
     #[test]
