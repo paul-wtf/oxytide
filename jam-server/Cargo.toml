@@ -1,0 +1,13 @@
+[package]
+name = "jam-server"
+version = "1.2.0"
+edition = "2021"
+description = "Relay server for Oxytide jams"
+license = "GPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "oxytide-jam-server"
+path = "src/main.rs"
+
+[dependencies]

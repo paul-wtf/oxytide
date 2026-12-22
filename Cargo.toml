@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "jam-proto", "jam-server"]
+resolver = "2"
+
 [package]
 name = "oxytide"
 version = "1.2.0"
@@ -16,7 +20,7 @@ base64 = "0.22"
 quick-xml = "0.41"
 dirs = "6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "blocking", "http2"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "macros", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "macros", "signal", "net"] }
 
 eframe = { version = "0.31", default-features = false, features = [
     "glow",
