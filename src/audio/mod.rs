@@ -315,6 +315,8 @@ struct Engine {
     /// A start on an exact frame that waits for the current deck to reach the mixer.
     start_at: Option<Instant>,
     last_buffered: Instant,
+    /// The buffer last told (deck, s, complete): only news is sent (a new deck is news).
+    told_buffer: Option<(u64, f64, bool)>,
 }
 
 impl Engine {
@@ -337,6 +339,7 @@ impl Engine {
             last_progress: Instant::now(),
             start_at: None,
             last_buffered: Instant::now(),
+            told_buffer: None,
         }
     }
 
@@ -710,13 +713,19 @@ impl Engine {
             }
         }
         if self.paused && self.last_buffered.elapsed() >= Duration::from_millis(100) {
-            if let Some(cur) = &self.cur {
+            // (after its Started: the app takes a buffer only for the song it knows is there)
+            if let Some(cur) = self.cur.as_ref().filter(|c| c.announce.is_none()) {
                 let deck_rate = cur.out_rate.load(Ordering::Acquire);
                 if deck_rate > 0 {
                     self.last_buffered = Instant::now();
                     #[allow(clippy::cast_precision_loss, reason = "a ring holds a few hundred thousand frames")]
                     let secs = cur.feed.status.filled() as f64 / f64::from(deck_rate);
-                    ev.send(AudioEv::Buffered { track_id: cur.req.track.id, secs, complete: cur.feed.status.finished() });
+                    let now = (cur.id, secs, cur.feed.status.finished());
+                    // a full (or stalled) buffer says nothing: a long pause stays quiet
+                    if buffer_news(self.told_buffer, now) {
+                        self.told_buffer = Some(now);
+                        ev.send(AudioEv::Buffered { track_id: cur.req.track.id, secs, complete: now.2 });
+                    }
                 }
             }
         }
@@ -998,6 +1007,11 @@ fn target_frame(snap: ClockSnap, epoch: Instant, at: Instant, rate: u32, now: In
     snap.frames + frames_in(at.saturating_duration_since(first_heard), rate)
 }
 
+/// Whether the buffer of a waiting deck changed enough to be told.
+fn buffer_news(told: Option<(u64, f64, bool)>, now: (u64, f64, bool)) -> bool {
+    told.is_none_or(|(id, secs, complete)| id != now.0 || complete != now.2 || (secs - now.1).abs() >= 0.05)
+}
+
 /// The start that has a deck standing at `deck` (s) heard at the spot `pos` would have been at
 /// `at`: `None` if it is too far off for that, or too soon to start any sooner.
 fn shifted_start(deck: f64, pos: f64, at: Instant, now: Instant) -> Option<Instant> {
@@ -1072,6 +1086,16 @@ mod start_tests {
         // too far off, or too soon to move it sooner: seek
         assert_eq!(shifted_start(10.5, 10.0, at, now), None);
         assert_eq!(shifted_start(9.990, 10.0, now + Duration::from_millis(30), now), None);
+    }
+
+    #[test]
+    fn a_buffer_is_told_only_when_it_changed() {
+        assert!(buffer_news(None, (1, 0.0, false)));
+        assert!(!buffer_news(Some((1, 2.0, false)), (1, 2.0, false)), "a full or stalled buffer says nothing");
+        assert!(!buffer_news(Some((1, 2.0, false)), (1, 2.01, false)));
+        assert!(buffer_news(Some((1, 2.0, false)), (1, 2.1, false)));
+        assert!(buffer_news(Some((1, 2.0, false)), (1, 2.0, true)));
+        assert!(buffer_news(Some((1, 2.0, false)), (2, 2.0, false)));
     }
 
     #[test]
