@@ -5,7 +5,6 @@
 //! What travels is the jam's own frames, sealed end to end as always: QUIC (and the tunnel) only
 //! carry them. Nothing here checks who is at the other end; the host's relay lets in only hellos
 //! for this jam's rooms, and only to join.
-#![allow(dead_code, reason = "the session takes it up in the next step (plan Task 6)")]
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -48,6 +47,8 @@ const FIRST_FRAME: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(5);
 const QUIC_IDLE: Duration = Duration::from_secs(15);
 const QUIC_KEEP_ALIVE: Duration = Duration::from_secs(5);
+/// How long a closing endpoint may take to tell the other side.
+const GOODBYE: Duration = Duration::from_millis(500);
 
 /// The rooms a host lets in (the jam's, and a moment after a kick also the new one).
 pub type Allowed = Arc<Mutex<Vec<RoomId>>>;
@@ -75,20 +76,35 @@ pub struct Reached {
 
 /// A guest's QUIC connection to its host, kept for reconnects.
 pub struct GuestLink {
-    // (the endpoint must live as long as its connection)
-    _endpoint: quinn::Endpoint,
+    endpoint: quinn::Endpoint,
     conn: quinn::Connection,
 }
 
-/// Holds a room on the server for this app and lets its guests in. Dropping it lets go.
+impl GuestLink {
+    /// Closes the connection, so that the host knows at once.
+    pub async fn close(self) {
+        goodbye(&self.endpoint).await;
+    }
+}
+
+async fn goodbye(endpoint: &quinn::Endpoint) {
+    endpoint.close(0u32.into(), b"");
+    let _ = timeout(GOODBYE, endpoint.wait_idle()).await;
+}
+
+/// Holds this app's rooms on the server and lets their guests in. Dropping it lets go of all.
 pub struct HostLink {
     endpoint: quinn::Endpoint,
-    tasks: Vec<JoinHandle<()>>,
+    hosting: Arc<Hosting>,
+    accept: JoinHandle<()>,
+    /// One control connection per room held (a second one for a moment after a kick).
+    rooms: Vec<(RoomId, JoinHandle<()>)>,
 }
 
 impl Drop for HostLink {
     fn drop(&mut self) {
-        for t in &self.tasks {
+        self.accept.abort();
+        for (_, t) in &self.rooms {
             t.abort();
         }
         self.endpoint.close(0u32.into(), b"");
@@ -224,7 +240,6 @@ fn endpoint(socket: std::net::UdpSocket, server: Option<quinn::ServerConfig>) ->
 /// What the host's tasks share.
 struct Hosting {
     server: SocketAddr,
-    room: RoomId,
     relay_port: u16,
     allowed: Allowed,
     /// Ways in at once (QUIC streams and tunnels): the room holds no more.
@@ -245,10 +260,45 @@ impl HostLink {
         let (stream, token, claim) = register(stream, room, [0; 16]).await?;
         let (socket, raw) = udp().map_err(|e| failed(&e))?;
         let endpoint = endpoint(socket, Some(server_config().map_err(HostError::Failed)?)).map_err(|e| failed(&e))?;
-        let hosting = Arc::new(Hosting { server: addr, room, relay_port, allowed, gate: Arc::new(Semaphore::new(max_in)), raw });
-        let control = tokio::spawn(control(hosting.clone(), stream, token, claim));
-        let accept = tokio::spawn(accept_quic(endpoint.clone(), hosting));
-        Ok(Self { endpoint, tasks: vec![control, accept] })
+        let hosting = Arc::new(Hosting { server: addr, relay_port, allowed, gate: Arc::new(Semaphore::new(max_in)), raw });
+        let control = tokio::spawn(control(hosting.clone(), room, stream, token, claim));
+        let accept = tokio::spawn(accept_quic(endpoint.clone(), hosting.clone()));
+        Ok(Self { endpoint, hosting, accept, rooms: vec![(room, control)] })
+    }
+
+    /// Holds another room as well (the new one after a kick), on the same connection for guests.
+    ///
+    /// # Errors
+    /// As `open`.
+    pub async fn hold(&mut self, room: RoomId) -> Result<(), HostError> {
+        let failed = |e: &dyn std::fmt::Display| HostError::Failed(format!("Could not reach the jam server ({e})"));
+        let stream = match timeout(CONNECT, TcpStream::connect(self.hosting.server)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(failed(&e)),
+            Err(_) => return Err(failed(&"no answer")),
+        };
+        let (stream, token, claim) = register(stream, room, [0; 16]).await?;
+        self.rooms.push((room, tokio::spawn(control(self.hosting.clone(), room, stream, token, claim))));
+        Ok(())
+    }
+
+    /// Lets go of every room, and closes the guests' connections, so that they know at once.
+    pub async fn close(self) {
+        self.accept.abort();
+        for (_, t) in &self.rooms {
+            t.abort();
+        }
+        goodbye(&self.endpoint).await;
+    }
+
+    /// Lets go of `room` on the server.
+    pub fn release(&mut self, room: RoomId) {
+        self.rooms.retain(|(r, t)| {
+            if *r == room {
+                t.abort();
+            }
+            *r != room
+        });
     }
 }
 
@@ -273,13 +323,13 @@ async fn register(mut stream: TcpStream, room: RoomId, claim: Token) -> Result<(
 
 /// Keeps the room held: pings, probes, punches toward guests and takes tunnels; takes the room
 /// back (with its claim) when the connection drops.
-async fn control(h: Arc<Hosting>, mut stream: TcpStream, mut token: Token, claim: Token) {
+async fn control(h: Arc<Hosting>, room: RoomId, mut stream: TcpStream, mut token: Token, claim: Token) {
     loop {
         serve_control(&h, stream, token).await;
         loop {
             sleep(CONTROL_RETRY).await;
             let Ok(Ok(s)) = timeout(CONNECT, TcpStream::connect(h.server)).await else { continue };
-            match register(s, h.room, claim).await {
+            match register(s, room, claim).await {
                 Ok((s, t, _)) => {
                     stream = s;
                     token = t;
@@ -477,7 +527,7 @@ async fn punch_through(frames: &mut Frames<OwnedReadHalf>, server: SocketAddr, t
     let connecting = endpoint.connect(SocketAddr::V4(host), SERVER_NAME).ok()?;
     let conn = timeout(PUNCH_FOR, connecting).await.ok()?.ok()?;
     let (send, recv) = conn.open_bi().await.ok()?;
-    Some((GuestLink { _endpoint: endpoint, conn }, send, recv))
+    Some((GuestLink { endpoint, conn }, send, recv))
 }
 
 #[cfg(test)]

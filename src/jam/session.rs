@@ -14,14 +14,16 @@ use std::time::{Duration, Instant};
 use jam_proto::frame::{read_frame, write_frame, ErrorKind, RoomId, ToClient, ToServer, DEFAULT_PORT, MAX_FRAME, PROTO_VERSION};
 use jam_proto::relay::{Limits, Relay};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::clock::{Clock, ClockView};
 use super::code::Code;
+use super::direct::{self, Allowed, GuestLink, HostError, HostLink, Path};
 use super::lan;
-use super::room::{Op, Play, Room};
+use super::room::{Op, Play, Room, Settings};
 use super::seal::{Identity, Opener, Sealer, SenderId};
 
 const TICK: Duration = Duration::from_millis(50);
@@ -54,6 +56,8 @@ const MAX_UNPACKED: usize = 16 << 20;
 const CLOCK_JUMP_US: u128 = 1_000_000;
 /// Rooms a LAN host answers for (the old one stays a moment after a kick).
 const LAN_ROOMS: usize = 2;
+/// How long a creator turning direct off waits for the server to let go of the hosted room.
+const UNHOST_WAIT: Duration = Duration::from_secs(3);
 
 pub enum Where {
     Lan,
@@ -68,10 +72,15 @@ pub struct Start {
     pub name: String,
     pub output_latency_ms: u32,
     pub offset_ms: i32,
+    /// How the jam is reached (only for one this app opens).
+    pub settings: Settings,
 }
 
 pub enum JamCmd {
     Op(Op),
+    /// The creator changes how the jam is reached.
+    #[allow(dead_code, reason = "the window sends it from the next step on (plan Task 7)")]
+    Settings(Settings),
     /// The own output's latency and the local offset changed (ms).
     Latency { output_ms: u32, offset_ms: i32 },
     Kick(SenderId),
@@ -90,6 +99,10 @@ pub enum JamEv {
     Reconnecting,
     /// Someone was removed: this is the room's code now.
     NewCode(Code),
+    /// How this app reaches the jam now: `None` through the server (or as the one it lives with).
+    Path(#[allow(dead_code, reason = "the window shows it from the next step on (plan Task 7)")] Option<Path>),
+    /// The jam server cannot do direct jams: the jam goes through it.
+    DirectUnsupported,
     Kicked,
     /// The jam is over for this app (English text for the window).
     Ended(String),
@@ -316,7 +329,14 @@ async fn read_into<R: AsyncRead + Send + Unpin + 'static>(mut r: R, tx: mpsc::Se
     }
 }
 
-async fn connect(to: &Target, room: RoomId, create: bool, clock: &Clock) -> Result<(Conn, Welcome), Refused> {
+/// What a relay answered a hello with.
+enum Answer {
+    Room(Conn, Welcome),
+    /// The room lives on its creator's computer; the connection is for being introduced.
+    Hosted(jam_proto::frame::Token, OwnedReadHalf, OwnedWriteHalf),
+}
+
+async fn connect(to: &Target, room: RoomId, create: bool, clock: &Clock) -> Result<Answer, Refused> {
     let unreachable = |e: &dyn std::fmt::Display| Refused::Unreachable(e.to_string());
     let stream = match tokio::time::timeout(CONNECT_TIMEOUT, to.connect()).await {
         Ok(Ok(s)) => s,
@@ -324,13 +344,7 @@ async fn connect(to: &Target, room: RoomId, create: bool, clock: &Clock) -> Resu
         Err(_) => return Err(unreachable(&"no answer")),
     };
     let _ = stream.set_nodelay(true);
-    let (r, w) = stream.into_split();
-    hello_over(r, Box::new(w), room, create, clock).await
-}
-
-/// Says hello over a connection already made and reads the answer.
-async fn hello_over<R: AsyncRead + Send + Unpin + 'static>(mut r: R, mut w: Writer, room: RoomId, create: bool, clock: &Clock) -> Result<(Conn, Welcome), Refused> {
-    let unreachable = |e: &dyn std::fmt::Display| Refused::Unreachable(e.to_string());
+    let (mut r, mut w) = stream.into_split();
     let sent = clock.local_us(Instant::now());
     write_frame(&mut w, &ToServer::Hello { version: PROTO_VERSION, room, create }.encode()).await.map_err(|e| unreachable(&e))?;
     let body = match tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut r)).await {
@@ -338,8 +352,75 @@ async fn hello_over<R: AsyncRead + Send + Unpin + 'static>(mut r: R, mut w: Writ
         Ok(Err(e)) => return Err(unreachable(&e)),
         Err(_) => return Err(unreachable(&"no answer")),
     };
+    if let Some(ToClient::Hosted { token }) = ToClient::decode(&body) {
+        return Ok(Answer::Hosted(token, r, w));
+    }
+    welcome(&body, r, Box::new(w), sent, clock).map(|(c, w)| Answer::Room(c, w))
+}
+
+/// How this app gets to rooms that live on their creator's computer.
+struct Way {
+    /// The QUIC connection to the host, kept for reconnects.
+    link: Option<GuestLink>,
+    /// Try punching through (off once it failed in this session: straight to the tunnel).
+    punch: bool,
+    path: Option<Path>,
+    /// What the window was told last (`told_yet` once it was told anything).
+    told: Option<Path>,
+    told_yet: bool,
+}
+
+impl Way {
+    fn new() -> Self {
+        // (debug builds: `OXYTIDE_JAM_NO_PUNCH` tries the tunnel, as a NAT would make it)
+        let punch = !(cfg!(debug_assertions) && std::env::var_os("OXYTIDE_JAM_NO_PUNCH").is_some());
+        Self { link: None, punch, path: None, told: None, told_yet: false }
+    }
+}
+
+/// Joins (or opens) `room` at `to`, also when it lives on its creator's computer.
+async fn join(to: &Target, room: RoomId, create: bool, clock: &Clock, way: &mut Way) -> Result<(Conn, Welcome), Refused> {
+    match connect(to, room, create, clock).await? {
+        Answer::Room(conn, w) => {
+            way.link = None;
+            way.path = None;
+            Ok((conn, w))
+        }
+        Answer::Hosted(token, r, w) => {
+            let reached = direct::reach((r, w), token, room, &mut way.link, way.punch, true).await.map_err(Refused::Unreachable)?;
+            if reached.path == Path::Tunnel {
+                way.punch = false;
+            }
+            way.path = Some(reached.path);
+            hello_over(reached.reader, reached.writer, room, false, clock).await
+        }
+    }
+}
+
+/// Says hello over a connection already made and reads the answer.
+async fn hello_over<R: AsyncRead + Send + Unpin + 'static>(mut r: R, mut w: Writer, room: RoomId, create: bool, clock: &Clock) -> Result<(Conn, Welcome), Refused> {
+    let unreachable = |e: &dyn std::fmt::Display| Refused::Unreachable(e.to_string());
+    let sent = clock.local_us(Instant::now());
+    write_frame(&mut w, &ToServer::Hello { version: PROTO_VERSION, room, create }.encode()).await.map_err(|e| unreachable(&e))?;
+    let body = loop {
+        let body = match tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut r)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => return Err(unreachable(&e)),
+            Err(_) => return Err(unreachable(&"no answer")),
+        };
+        // (through the tunnel: what the server said while introducing comes first)
+        if !matches!(ToClient::decode(&body), Some(ToClient::Seen { .. } | ToClient::Peer { .. })) {
+            break body;
+        }
+    };
+    welcome(&body, r, w, sent, clock)
+}
+
+/// The connection, if `body` is a welcome.
+fn welcome<R: AsyncRead + Send + Unpin + 'static>(body: &[u8], r: R, w: Writer, sent: u64, clock: &Clock) -> Result<(Conn, Welcome), Refused> {
+    let unreachable = |e: &dyn std::fmt::Display| Refused::Unreachable(e.to_string());
     let received = clock.local_us(Instant::now());
-    match ToClient::decode(&body) {
+    match ToClient::decode(body) {
         Some(ToClient::Welcome { member, server_time, members, .. }) => {
             let (tx, frames) = mpsc::channel(1024);
             let reader = tokio::spawn(read_into(r, tx));
@@ -389,7 +470,9 @@ impl LanHost {
             Err(_) => TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.map_err(|e| format!("Could not open a room on this network ({e})"))?,
         };
         let port = listener.local_addr().map_err(|e| format!("Could not open a room on this network ({e})"))?.port();
-        let relay = Relay::new(Limits::default());
+        // guests of a direct jam all come from 127.0.0.1 (through this app's QUIC and tunnels)
+        let limits = Limits { max_per_ip: Limits::default().max_members, ..Limits::default() };
+        let relay = Relay::new(limits);
         let relay = tokio::spawn(async move { relay.serve(listener).await });
         let rooms = lan::Rooms::default();
         let answer = lan::answer(rooms.clone(), port).await;
@@ -437,6 +520,8 @@ enum Todo {
     Rekey(Code),
     Kicked,
     Hello,
+    /// The creator moved the room (direct on or off): connect anew.
+    Move,
 }
 
 struct Lost {
@@ -455,6 +540,14 @@ struct Session<'a> {
     target: Target,
     lan: bool,
     host: Option<LanHost>,
+    /// The jam server, if there is one (`host:port`).
+    server: Option<(String, u16)>,
+    /// This app holds the room on the server: it lives here (a direct jam).
+    direct: Option<HostLink>,
+    allowed: Allowed,
+    /// A host given up (direct turned off), kept a moment so that what was said reaches everyone.
+    retiring_host: Option<(LanHost, Instant)>,
+    way: Way,
     /// This app opened the room.
     opened: bool,
     code: Code,
@@ -487,32 +580,54 @@ impl<'a> Session<'a> {
         let me = random_sender()?;
         let identity = Identity::random().map_err(|e| format!("Could not start the jam ({e})"))?;
         let opened = start.code.is_none();
-        let (target, host, lan) = match (&start.place, &start.code) {
-            (Where::Server(text), _) => {
-                let (host, port) = host_port(text);
-                (Target::Host(host, port), None, false)
-            }
-            (Where::Lan, None) => {
-                let (port, host) = LanHost::open().await?;
-                (Target::Addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port))), Some(host), true)
-            }
-            (Where::Lan, Some(code)) => match lan::find(code.room_id()).await {
-                Some(a) => (Target::Addr(a), None, true),
-                None => return Err("No jam with this code found on this network".into()),
-            },
+        let server = match &start.place {
+            Where::Server(text) => Some(host_port(text)),
+            Where::Lan => None,
         };
+        let mut settings = start.settings;
+        settings.direct &= opened && server.is_some();
         let fresh = || Code::random().map_err(|e| format!("Could not start the jam ({e})"));
         let mut code = match start.code {
             Some(c) => c,
             None => fresh()?,
         };
+        let mut direct = None;
+        let mut allowed = Allowed::default();
+        let (target, host, lan) = match (&server, &start.place, opened) {
+            (Some(server), _, true) if settings.direct => {
+                let (port, host) = LanHost::open().await?;
+                allowed = Arc::new(Mutex::new(vec![code.room_id()]));
+                match HostLink::open(server, code.room_id(), port, allowed.clone(), Limits::default().max_members).await {
+                    Ok(link) => {
+                        direct = Some(link);
+                        (Target::Addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port))), Some(host), false)
+                    }
+                    Err(HostError::Unsupported) => {
+                        out.send(JamEv::DirectUnsupported);
+                        settings.direct = false;
+                        (Target::Host(server.0.clone(), server.1), None, false)
+                    }
+                    Err(HostError::Failed(e)) => return Err(e),
+                }
+            }
+            (Some(server), _, _) => (Target::Host(server.0.clone(), server.1), None, false),
+            (None, _, true) => {
+                let (port, host) = LanHost::open().await?;
+                (Target::Addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port))), Some(host), true)
+            }
+            (None, _, false) => match lan::find(code.room_id()).await {
+                Some(a) => (Target::Addr(a), None, true),
+                None => return Err("No jam with this code found on this network".into()),
+            },
+        };
         let clock = Clock::new();
+        let mut way = Way::new();
         let mut tries = 0;
         let (conn, welcome) = loop {
             if let Some(h) = &host {
                 h.add(code.room_id());
             }
-            match connect(&target, code.room_id(), opened, &clock).await {
+            match join(&target, code.room_id(), opened, &clock, &mut way).await {
                 Ok(c) => break c,
                 Err(Refused::Said(ErrorKind::RoomExists)) if opened && tries < 3 => {
                     tries += 1;
@@ -532,6 +647,11 @@ impl<'a> Session<'a> {
             target,
             lan,
             host,
+            server,
+            direct,
+            allowed,
+            retiring_host: None,
+            way,
             opened,
             sealer: Sealer::new(&code, 0, me),
             opener: Opener::new(&code, 0),
@@ -556,6 +676,9 @@ impl<'a> Session<'a> {
         };
         out.send(JamEv::Opened { code: s.code.clone(), lan, me });
         s.connected(conn, &welcome, opened).await;
+        if opened && settings != Settings::default() {
+            s.send_op(&Op::Settings(settings)).await;
+        }
         Ok(s)
     }
 
@@ -598,6 +721,13 @@ impl<'a> Session<'a> {
         if let Some(mut c) = self.conn.take() {
             let _ = c.writer.shutdown().await;
         }
+        // (before the runtime goes: QUIC says goodbye in packets of its own)
+        if let Some(link) = self.direct.take() {
+            link.close().await;
+        }
+        if let Some(link) = self.way.link.take() {
+            link.close().await;
+        }
     }
 
     fn room_now(&self) -> u64 {
@@ -624,6 +754,7 @@ impl<'a> Session<'a> {
                 self.offset_ms = offset_ms;
             }
             JamCmd::Kick(sender) => self.kick(sender).await,
+            JamCmd::Settings(settings) => self.set(settings).await,
             JamCmd::Leave => {}
             #[cfg(test)]
             JamCmd::DropConnection => self.lose(),
@@ -667,6 +798,11 @@ impl<'a> Session<'a> {
         }
         self.conn = Some(conn);
         self.lost = None;
+        if !self.way.told_yet || self.way.told != self.way.path {
+            self.way.told_yet = true;
+            self.way.told = self.way.path;
+            self.out.send(JamEv::Path(self.way.path));
+        }
         self.sent = 0;
         self.echoed = 0;
         self.pings = 0;
@@ -714,7 +850,7 @@ impl<'a> Session<'a> {
     }
 
     fn the_host(&self) -> bool {
-        if self.lan { self.host.is_some() } else { self.room.creator == Some(self.me) }
+        self.host.is_some() || (!self.lan && self.room.creator == Some(self.me))
     }
 
     async fn retry(&mut self) -> bool {
@@ -723,17 +859,18 @@ impl<'a> Session<'a> {
         if now < lost.next {
             return true;
         }
-        let lan_guest = self.lan && self.host.is_none();
+        // the jam lives with its host: when that is gone, so is the jam
+        let lan_guest = self.host.is_none() && (self.lan || (self.room.settings.direct && self.room.creator != Some(self.me)));
         if now.duration_since(lost.since) >= if lan_guest { LAN_GIVE_UP } else { GIVE_UP } {
             self.out.clear();
             self.out.send(JamEv::Ended(if lan_guest { "The jam has ended" } else { "Lost the connection to the jam" }.into()));
             return false;
         }
         let room = self.code.room_id();
-        let mut result = connect(&self.target, room, false, &self.clock).await;
+        let mut result = join(&self.target, room, false, &self.clock, &mut self.way).await;
         if self.the_host() && matches!(result, Err(Refused::Said(ErrorKind::NoSuchRoom))) {
             // the room went with its last member: open it again
-            result = connect(&self.target, room, true, &self.clock).await;
+            result = join(&self.target, room, true, &self.clock, &mut self.way).await;
         }
         match result {
             Ok((conn, w)) => self.connected(conn, &w, true).await,
@@ -751,6 +888,9 @@ impl<'a> Session<'a> {
     async fn tick(&mut self) -> bool {
         let now = Instant::now();
         self.retired.retain(|(_, at)| now < *at + LINGER);
+        if self.retiring_host.as_ref().is_some_and(|(_, at)| now >= *at + LINGER) {
+            self.retiring_host = None;
+        }
         if self.conn.is_none() {
             return self.retry().await;
         }
@@ -915,7 +1055,11 @@ impl<'a> Session<'a> {
                 if let Op::Forget { sender: gone } | Op::Kicked { sender: gone } = &op {
                     self.left_at.remove(gone);
                 }
+                let moves = matches!(&op, Op::Settings(new) if from_creator && sender != self.me && new.direct != self.room.settings.direct);
                 self.room.apply(seq, from, sender, op, now);
+                if moves {
+                    self.todo.push(Todo::Move);
+                }
             }
         }
     }
@@ -930,6 +1074,15 @@ impl<'a> Session<'a> {
                 }
                 Todo::Rekey(code) => self.rekeyed(code).await,
                 Todo::Hello => self.say_hello().await,
+                Todo::Move => {
+                    let old = self.conn.take();
+                    self.retire(old).await;
+                    self.way.link = None;
+                    self.lose();
+                    if let Some(l) = &mut self.lost {
+                        l.next = Instant::now();
+                    }
+                }
                 Todo::Kicked => {
                     self.out.clear();
                     self.out.send(JamEv::Kicked);
@@ -949,7 +1102,7 @@ impl<'a> Session<'a> {
             h.add(code.room_id());
         }
         self.out.send(JamEv::NewCode(code));
-        match connect(&self.target, self.code.room_id(), false, &self.clock).await {
+        match join(&self.target, self.code.room_id(), false, &self.clock, &mut self.way).await {
             Ok((conn, w)) => self.connected(conn, &w, true).await,
             Err(r) => {
                 log::info!("jam: could not follow to the new room yet ({})", refusal(&r));
@@ -969,7 +1122,7 @@ impl<'a> Session<'a> {
             if let Some(h) = &self.host {
                 h.add(code.room_id());
             }
-            match connect(&self.target, code.room_id(), true, &self.clock).await {
+            match join(&self.target, code.room_id(), true, &self.clock, &mut self.way).await {
                 Ok((conn, w)) => break (code, conn, w),
                 Err(Refused::Said(ErrorKind::RoomExists)) if tries < 3 => tries += 1,
                 Err(r) => {
@@ -978,6 +1131,22 @@ impl<'a> Session<'a> {
                 }
             }
         };
+        let old_room = self.code.room_id();
+        if let Some(link) = &mut self.direct {
+            // guests follow through the server: it must know the new room lives here
+            allow(&self.allowed, code.room_id());
+            match link.hold(code.room_id()).await {
+                Ok(()) => {}
+                Err(HostError::Failed(e)) => {
+                    log::warn!("jam: no new room for the others ({e})");
+                    return;
+                }
+                Err(HostError::Unsupported) => {
+                    log::warn!("jam: no new room for the others (the server forgot direct jams)");
+                    return;
+                }
+            }
+        }
         let bytes = code.to_bytes();
         let sealed: Vec<(SenderId, Vec<u8>)> = self
             .room
@@ -998,33 +1167,308 @@ impl<'a> Session<'a> {
             let _ = write_op(c, &mut old_sealer, &Op::Kicked { sender: victim }).await && write_op(c, &mut old_sealer, &Op::Rekey { sealed }).await;
         }
         self.retire(old_conn).await;
+        if let Some(link) = &mut self.direct {
+            // the old code leads nowhere now
+            link.release(old_room);
+            self.allowed.lock().unwrap_or_else(PoisonError::into_inner).retain(|r| *r != old_room);
+        }
         self.out.send(JamEv::NewCode(code));
+    }
+
+    /// The creator changes how the jam is reached; a change of `direct` moves the room.
+    async fn set(&mut self, mut new: Settings) {
+        if self.room.creator != Some(self.me) || !self.synced || self.conn.is_none() {
+            return;
+        }
+        new.direct &= self.server.is_some();
+        if new == self.room.settings {
+            return;
+        }
+        let moved = match (self.room.settings.direct, new.direct) {
+            (false, true) => self.go_direct(new).await,
+            (true, false) => self.leave_direct(new).await,
+            _ => false,
+        };
+        if !moved {
+            new.direct = self.room.settings.direct;
+            if new != self.room.settings {
+                self.send_op(&Op::Settings(new)).await;
+            }
+        }
+    }
+
+    /// Moves the room to this app: its relay, held on the server. Tells the others in the old
+    /// room once the new one is there.
+    async fn go_direct(&mut self, new: Settings) -> bool {
+        let Some(server) = self.server.clone() else { return false };
+        let room = self.code.room_id();
+        let (port, host) = match LanHost::open().await {
+            Ok(h) => h,
+            Err(e) => {
+                log::info!("jam: could not go direct ({e})");
+                return false;
+            }
+        };
+        host.add(room);
+        let allowed: Allowed = Arc::new(Mutex::new(vec![room]));
+        let link = match HostLink::open(&server, room, port, allowed.clone(), Limits::default().max_members).await {
+            Ok(l) => l,
+            Err(HostError::Unsupported) => {
+                self.out.send(JamEv::DirectUnsupported);
+                return false;
+            }
+            Err(HostError::Failed(e)) => {
+                log::info!("jam: could not go direct ({e})");
+                return false;
+            }
+        };
+        let local = Target::Addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        let (conn, w) = match join(&local, room, true, &self.clock, &mut self.way).await {
+            Ok(c) => c,
+            Err(r) => {
+                log::info!("jam: could not go direct ({})", refusal(&r));
+                return false;
+            }
+        };
+        self.move_to(conn, &w, new).await;
+        self.target = local;
+        self.host = Some(host);
+        self.direct = Some(link);
+        self.allowed = allowed;
+        true
+    }
+
+    /// Moves the room back to the server. Lets go of it there first, so that whoever comes back
+    /// finds the room the server carries, not the one about to close here.
+    async fn leave_direct(&mut self, new: Settings) -> bool {
+        let Some(server) = self.server.clone() else { return false };
+        let room = self.code.room_id();
+        self.direct = None;
+        let target = Target::Host(server.0, server.1);
+        let until = Instant::now() + UNHOST_WAIT;
+        let result = loop {
+            match join(&target, room, true, &self.clock, &mut self.way).await {
+                // (still hosted until the server noticed; or a room left over there)
+                Err(Refused::Said(ErrorKind::RoomExists)) if Instant::now() < until => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(Refused::Said(ErrorKind::RoomExists)) => break join(&target, room, false, &self.clock, &mut self.way).await,
+                other => break other,
+            }
+        };
+        self.target = target;
+        self.retiring_host = self.host.take().map(|h| (h, Instant::now()));
+        self.allowed = Allowed::default();
+        match result {
+            Ok((conn, w)) => self.move_to(conn, &w, new).await,
+            Err(r) => {
+                log::info!("jam: could not move the room back yet ({})", refusal(&r));
+                let mut old = self.conn.take();
+                if let Some(c) = &mut old {
+                    let _ = write_op(c, &mut self.sealer, &Op::Settings(new)).await;
+                }
+                self.retire(old).await;
+                self.lose();
+            }
+        }
+        true
+    }
+
+    /// Says `new` in the old room, then goes on in the new one (`conn`) and says it there too.
+    async fn move_to(&mut self, conn: Conn, w: &Welcome, new: Settings) {
+        let mut old = self.conn.take();
+        if let Some(c) = &mut old {
+            let _ = write_op(c, &mut self.sealer, &Op::Settings(new)).await;
+        }
+        self.retire(old).await;
+        self.connected(conn, w, true).await;
+        self.send_op(&Op::Settings(new)).await;
+    }
+}
+
+/// Lets `room` in at this app's relay (with at most one other: the old one after a kick).
+fn allow(allowed: &Allowed, room: RoomId) {
+    let mut rooms = allowed.lock().unwrap_or_else(PoisonError::into_inner);
+    rooms.push(room);
+    while rooms.len() > LAN_ROOMS {
+        rooms.remove(0);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jam::room::{After, Play};
+    use crate::jam::room::{After, Play, Settings};
     use crate::model::Track;
     use jam_proto::relay::{Limits, Relay};
 
-    /// A relay on loopback, in a runtime of its own.
+    /// A relay on loopback (TCP and UDP on one port), in a runtime of its own.
     fn relay() -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let (l, udp) = loop {
+                    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    if let Ok(udp) = tokio::net::UdpSocket::bind(l.local_addr().unwrap()).await {
+                        break (l, udp);
+                    }
+                };
+                tx.send(l.local_addr().unwrap().to_string()).unwrap();
+                let relay = Relay::new(Limits::default());
+                let r = relay.clone();
+                tokio::spawn(async move { r.serve_udp(udp).await });
+                relay.serve(l).await;
+            });
+        });
+        rx.recv().unwrap()
+    }
+
+    /// A jam server as 1.3.0 was: it does not know `Host` and closes such a connection.
+    fn old_relay() -> String {
+        let real = relay();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
                 let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 tx.send(l.local_addr().unwrap().to_string()).unwrap();
-                Relay::new(Limits::default()).serve(l).await;
+                while let Ok((mut c, _)) = l.accept().await {
+                    let real = real.clone();
+                    tokio::spawn(async move {
+                        let Ok(first) = read_frame(&mut c).await else { return };
+                        if matches!(ToServer::decode(&first), Some(ToServer::Host { .. }) | None) {
+                            return;
+                        }
+                        let mut up = TcpStream::connect(real).await.unwrap();
+                        write_frame(&mut up, &first).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+                    });
+                }
             });
         });
         rx.recv().unwrap()
     }
 
     fn start(place: Where, code: Option<Code>, name: &str) -> Jam {
-        Jam::start(Start { place, code, name: name.into(), output_latency_ms: 20, offset_ms: 0 })
+        start_with(place, code, name, Settings::default())
+    }
+
+    fn start_with(place: Where, code: Option<Code>, name: &str, settings: Settings) -> Jam {
+        Jam::start(Start { place, code, name: name.into(), output_latency_ms: 20, offset_ms: 0, settings })
+    }
+
+    const DIRECT: Settings = Settings { direct: true, discord: false };
+
+    /// Rooms on this computer answer on UDP 7744, and only one of them can: one test at a time.
+    fn lan_port() -> std::sync::MutexGuard<'static, ()> {
+        static PORT: Mutex<()> = Mutex::new(());
+        PORT.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn all_here(r: &Room, n: usize) -> bool {
+        r.members.len() == n && r.members.iter().all(|m| m.server_no.is_some())
+    }
+
+    fn playing(r: &Room) -> bool {
+        matches!(r.play, Play::Playing { .. })
+    }
+
+    /// A playing room: two songs, the first one started for everyone.
+    fn play_in(jams: &[&Jam], creator: SenderId) {
+        jams[0].send(JamCmd::Op(Op::Add { entries: tracks(2), after: After::End, seed: 0 }));
+        for j in jams {
+            room_where(j, 5, |r| r.queue.len() == 2);
+        }
+        jams[0].send(JamCmd::Op(Op::PlayEntry { entry: (creator, 1), pos: 0.0, play: true }));
+        let prep = prep_of(&room_where(jams[0], 5, |r| prep_of(r).is_some())).unwrap();
+        for j in jams {
+            j.send(JamCmd::Op(Op::Ready { prep, duration_ms: 100_000 }));
+        }
+        for j in jams {
+            room_where(j, 5, playing);
+        }
+    }
+
+    #[test]
+    fn a_direct_jam_takes_two_guests() {
+        let _port = lan_port();
+        let addr = relay();
+        let a = start_with(Where::Server(addr.clone()), None, "A", DIRECT);
+        let (code, _) = opened(&a);
+        let b = start(Where::Server(addr.clone()), Some(code.clone()), "B");
+        let c = start(Where::Server(addr), Some(code), "C");
+        opened(&b);
+        opened(&c);
+        let path = wait(&b, 10, |ev| if let JamEv::Path(p) = ev { Some(p) } else { None });
+        assert!(path.is_some(), "B came in directly, on the local network or through the tunnel");
+        let ra = room_where(&a, 10, |r| all_here(r, 3));
+        assert!(ra.settings.direct);
+        room_where(&c, 10, |r| all_here(r, 3) && r.settings.direct);
+    }
+
+    #[test]
+    fn switching_direct_off_and_on_keeps_everyone() {
+        let _port = lan_port();
+        let Pair { a, b, a_me, .. } = pair();
+        play_in(&[&a, &b], a_me);
+        // (`wait` passes over other events: the path first, it comes before the room)
+        a.send(JamCmd::Settings(DIRECT));
+        wait(&b, 10, |ev| matches!(ev, JamEv::Path(Some(_))).then_some(()));
+        room_where(&b, 10, |r| r.settings.direct && all_here(r, 2) && playing(r));
+        room_where(&a, 10, |r| r.settings.direct && all_here(r, 2) && playing(r));
+        a.send(JamCmd::Settings(Settings::default()));
+        wait(&b, 15, |ev| matches!(ev, JamEv::Path(None)).then_some(()));
+        room_where(&b, 10, |r| !r.settings.direct && all_here(r, 2) && playing(r));
+        room_where(&a, 10, |r| !r.settings.direct && all_here(r, 2) && playing(r));
+        // and on again, everyone along
+        a.send(JamCmd::Settings(DIRECT));
+        wait(&b, 10, |ev| matches!(ev, JamEv::Path(Some(_))).then_some(()));
+        room_where(&b, 10, |r| r.settings.direct && all_here(r, 2) && playing(r));
+    }
+
+    #[test]
+    fn a_kick_in_a_direct_jam_moves_the_others() {
+        let _port = lan_port();
+        let addr = relay();
+        let a = start_with(Where::Server(addr.clone()), None, "A", DIRECT);
+        let (code, a_me) = opened(&a);
+        let b = start(Where::Server(addr.clone()), Some(code.clone()), "B");
+        let c = start(Where::Server(addr), Some(code.clone()), "C");
+        let (_, b_me) = opened(&b);
+        let (_, c_me) = opened(&c);
+        room_where(&a, 10, |r| all_here(r, 3));
+        a.send(JamCmd::Kick(c_me));
+        wait(&c, 10, |ev| matches!(ev, JamEv::Kicked).then_some(()));
+        let new_b = wait(&b, 10, |ev| if let JamEv::NewCode(c) = ev { Some(c) } else { None });
+        assert_ne!(new_b, code);
+        let rb = room_where(&b, 10, |r| all_here(r, 2));
+        assert!(rb.members.iter().all(|m| m.sender == a_me || m.sender == b_me));
+    }
+
+    #[test]
+    fn an_old_server_carries_the_jam() {
+        let _port = lan_port();
+        let addr = old_relay();
+        let a = start_with(Where::Server(addr.clone()), None, "A", DIRECT);
+        wait(&a, 10, |ev| matches!(ev, JamEv::DirectUnsupported).then_some(()));
+        let (code, _) = opened(&a);
+        let b = start(Where::Server(addr), Some(code), "B");
+        opened(&b);
+        let rb = room_where(&b, 10, |r| all_here(r, 2));
+        assert!(!rb.settings.direct);
+    }
+
+    #[test]
+    fn guests_of_a_direct_jam_give_up_when_its_host_is_gone() {
+        let _port = lan_port();
+        let addr = relay();
+        let a = start_with(Where::Server(addr.clone()), None, "A", DIRECT);
+        let (code, _) = opened(&a);
+        let b = start(Where::Server(addr), Some(code), "B");
+        opened(&b);
+        room_where(&b, 10, |r| all_here(r, 2) && r.settings.direct);
+        drop(a);
+        let e = wait(&b, 30, |ev| if let JamEv::Ended(e) = ev { Some(e) } else { None });
+        assert_eq!(e, "The jam has ended");
     }
 
     /// The next event that `pick` takes, within `secs`.
@@ -1262,6 +1706,7 @@ mod tests {
 
     #[test]
     fn lan_discovery_finds_the_room() {
+        let _port = lan_port();
         let a = start(Where::Lan, None, "A");
         let (code, _) = opened(&a);
         let b = start(Where::Lan, Some(code), "B");

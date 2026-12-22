@@ -27,6 +27,8 @@ const LATENCY_EVERY: Duration = Duration::from_secs(10);
 const LATENCY_STEP_MS: u32 = 10;
 /// The name the others see when none is set (never the account's).
 const NO_NAME: &str = "Guest";
+/// The jam server is older than direct jams: the jam goes through it as before.
+const DIRECT_UNSUPPORTED: &str = "This jam server cannot do direct jams yet, so the jam goes through it";
 
 /// The own queue while a jam is on.
 #[derive(Clone, Default)]
@@ -229,7 +231,8 @@ impl App {
             Where::Lan => None,
             Where::Server(s) => Some(s.clone()),
         };
-        let jam = Jam::start(Start { place, code: code.clone(), name, output_latency_ms: self.out_latency_ms, offset_ms: self.cfg.jam_offset_ms() });
+        let settings = crate::jam::room::Settings::default();
+        let jam = Jam::start(Start { place, code: code.clone(), name, output_latency_ms: self.out_latency_ms, offset_ms: self.cfg.jam_offset_ms(), settings });
         self.jam_pending = Some(Pending { jam, opening, code, server });
         self.toast(if opening { "Opening a jam…".into() } else { "Joining the jam…".into() });
     }
@@ -528,6 +531,7 @@ impl App {
         if let Some(pending) = &self.jam_pending {
             let mut opened = None;
             let mut failed = None;
+            let mut unsupported = false;
             while let Some(ev) = pending.jam.try_recv() {
                 match ev {
                     JamEv::Opened { code, lan, me } => {
@@ -538,8 +542,12 @@ impl App {
                         failed = Some(e);
                         break;
                     }
+                    JamEv::DirectUnsupported => unsupported = true,
                     _ => {}
                 }
+            }
+            if unsupported {
+                self.toast(DIRECT_UNSUPPORTED.into());
             }
             if let Some(e) = failed {
                 if let Some(Pending { code: Some(code), server, .. }) = self.jam_pending.take() {
@@ -576,7 +584,8 @@ impl App {
                 }
                 JamEv::Kicked => return self.jam_leave(Some("You were removed from the jam".into())),
                 JamEv::Ended(e) | JamEv::Failed(e) => return self.jam_leave(Some(e)),
-                JamEv::Opened { .. } => {}
+                JamEv::DirectUnsupported => self.toast(DIRECT_UNSUPPORTED.into()),
+                JamEv::Opened { .. } | JamEv::Path(_) => {}
             }
         }
     }
