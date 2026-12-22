@@ -527,10 +527,17 @@ mod tray {
                 }));
             }
 
-            let (rgba, w, h) = if menu_on_click { template_rgba()? } else { icon_rgba(32)? };
-            let icon = tray_icon::Icon::from_rgba(rgba, w, h).ok()?;
             let builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_menu_on_left_click(menu_on_click).with_tooltip("Oxytide");
-            let builder = if menu_on_click { builder.with_icon_templated(icon) } else { builder.with_icon(icon) };
+            #[cfg(target_os = "macos")]
+            let builder = {
+                let (rgba, w, h) = template_rgba()?;
+                builder.with_icon_templated(tray_icon::Icon::from_rgba(rgba, w, h).ok()?)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let builder = {
+                let (rgba, w, h) = icon_rgba(32)?;
+                builder.with_icon(tray_icon::Icon::from_rgba(rgba, w, h).ok()?)
+            };
             let tray = builder
                 .build()
                 .map_err(|e| log::warn!("tray icon unavailable: {e}"))
@@ -545,6 +552,7 @@ mod tray {
 
     /// The menu bar shows a template image: only its alpha counts, and macOS colours it to suit
     /// the bar. The light mark of the icon becomes the shape; its dark plate disappears.
+    #[cfg(target_os = "macos")]
     fn template_rgba() -> Option<(Vec<u8>, u32, u32)> {
         let (mut rgba, w, h) = icon_rgba(36)?;
         for px in rgba.as_chunks_mut::<4>().0 {
