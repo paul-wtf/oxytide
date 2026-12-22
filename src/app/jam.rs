@@ -40,12 +40,29 @@ pub(super) struct SavedQueue {
     pub playing_from: Option<String>,
 }
 
+/// What someone asked for before the name was asked (see `Dialog::JamName`).
+pub(super) enum JamIntent {
+    Start,
+    Join { code: Code, server: String },
+}
+
+/// A jam being opened or joined.
+pub(super) struct Pending {
+    jam: Jam,
+    /// This app opens the room.
+    opening: bool,
+    /// The code asked for (to ask again with it if joining fails).
+    code: Option<Code>,
+    /// The relay's address; `None` on the local network.
+    server: Option<String>,
+}
+
 pub(super) struct JamState {
     pub jam: Jam,
     pub me: SenderId,
     pub code: Code,
-    #[allow(dead_code, reason = "the jam panel shows it (next step)")]
-    pub lan: bool,
+    /// The relay's address as given; `None` on the local network.
+    pub server: Option<String>,
     pub room: Arc<Room>,
     pub clock: ClockView,
     pub follower: Follower,
@@ -129,7 +146,45 @@ impl SavedQueue {
     }
 }
 
+/// Where a jam happens, from a server address as people type it (empty: the local network).
+pub(super) fn place_of(server: &str) -> Where {
+    match server.trim() {
+        "" => Where::Lan,
+        s => Where::Server(s.to_string()),
+    }
+}
+
+/// What the copy button puts on the clipboard.
+pub(super) fn invitation(code: &Code, server: Option<&str>) -> String {
+    match server {
+        Some(s) => format!("Oxytide jam: {} · server {s}", code.display()),
+        None => format!("Oxytide jam: {}", code.display()),
+    }
+}
+
+/// At most `max` characters of `text`.
+pub(super) fn clip_chars(text: &mut String, max: usize) {
+    if let Some((cut, _)) = text.char_indices().nth(max) {
+        text.truncate(cut);
+    }
+}
+
 impl App {
+    /// Starts or joins as asked, once there is a name to go by (otherwise it asks for one).
+    pub(super) fn jam_begin(&mut self, intent: JamIntent) {
+        if self.cfg.jam_name.trim().is_empty() {
+            self.dialog = Some(super::Dialog::JamName { name: String::new(), then: intent });
+            return;
+        }
+        match intent {
+            JamIntent::Start => {
+                let place = place_of(&self.cfg.jam_server);
+                self.jam_start(place, None);
+            }
+            JamIntent::Join { code, server } => self.jam_start(place_of(&server), Some(code)),
+        }
+    }
+
     /// Opens a room (`code` `None`) or joins one; the jam is on once it says it is.
     pub(super) fn jam_start(&mut self, place: Where, code: Option<Code>) {
         if self.jam.is_some() || self.jam_pending.is_some() {
@@ -140,8 +195,17 @@ impl App {
             name => name.to_string(),
         };
         let opening = code.is_none();
-        let jam = Jam::start(Start { place, code, name, output_latency_ms: self.out_latency_ms, offset_ms: self.cfg.jam_offset_ms() });
-        self.jam_pending = Some((jam, opening));
+        let server = match &place {
+            Where::Lan => None,
+            Where::Server(s) => Some(s.clone()),
+        };
+        let jam = Jam::start(Start { place, code: code.clone(), name, output_latency_ms: self.out_latency_ms, offset_ms: self.cfg.jam_offset_ms() });
+        self.jam_pending = Some(Pending { jam, opening, code, server });
+        self.toast(if opening { "Opening a jam…".into() } else { "Joining the jam…".into() });
+    }
+
+    pub(super) fn jam_connecting(&self) -> bool {
+        self.jam_pending.is_some()
     }
 
     pub(super) fn in_jam(&self) -> bool {
@@ -372,7 +436,7 @@ impl App {
     /// after the start (`OXYTIDE_JAM_AT=<s>`, default 4) and writes its code to the file
     /// `OXYTIDE_JAM_CODE_OUT`; with `OXYTIDE_JAM_CODE_IN=<file>` it joins the jam whose code is
     /// in that file instead (once the file is there). `OXYTIDE_JAM_SCRIPT=10:pause;14:play;
-    /// 18:seek=5;22:next;30:prev;40:leave` presses buttons that many seconds after the start.
+    /// 18:seek=5;22:next;30:prev;35:kick=Bo;40:leave` presses buttons that many seconds after the start.
     /// For trying jams with several instances.
     #[cfg(debug_assertions)]
     pub(super) fn jam_hook(&mut self) {
@@ -392,6 +456,13 @@ impl App {
                 log::debug!("jam script at {at} s: {act}");
                 match act.split_once('=') {
                     Some(("seek", pos)) => self.seek(pos.parse().unwrap_or(0.0)),
+                    Some(("kick", name)) => {
+                        if let Some(state) = &self.jam {
+                            if let Some(m) = state.room.members.iter().find(|m| m.name == name && m.left_seq.is_none()) {
+                                state.jam.send(JamCmd::Kick(m.sender));
+                            }
+                        }
+                    }
                     _ => match act {
                         "pause" | "play" => self.toggle_play(),
                         "next" => self.advance(false),
@@ -423,11 +494,10 @@ impl App {
 
     /// What the session says: the jam opened, the room changed, it is over.
     pub(super) fn handle_jam_events(&mut self) {
-        if let Some((pending, opening)) = &self.jam_pending {
-            let opening = *opening;
+        if let Some(pending) = &self.jam_pending {
             let mut opened = None;
             let mut failed = None;
-            while let Some(ev) = pending.try_recv() {
+            while let Some(ev) = pending.jam.try_recv() {
                 match ev {
                     JamEv::Opened { code, lan, me } => {
                         opened = Some((code, lan, me));
@@ -441,13 +511,18 @@ impl App {
                 }
             }
             if let Some(e) = failed {
-                self.jam_pending = None;
-                self.toast(e);
+                if let Some(Pending { code: Some(code), server, .. }) = self.jam_pending.take() {
+                    // ask again, with what was typed and why it did not work
+                    self.dialog = Some(super::Dialog::JamJoin { code: code.display(), server: server.unwrap_or_default(), error: Some(e) });
+                } else {
+                    self.toast(e);
+                }
                 return;
             }
             if let Some((code, lan, me)) = opened {
-                if let Some((jam, _)) = self.jam_pending.take() {
-                    self.jam_opened(jam, code, lan, me, opening);
+                if let Some(p) = self.jam_pending.take() {
+                    let server = if lan { None } else { p.server };
+                    self.jam_opened(p.jam, code, server, me, p.opening);
                 }
             }
         }
@@ -463,10 +538,10 @@ impl App {
                     }
                 }
                 JamEv::NewCode(code) => {
+                    self.toast(format!("New jam code: {}", code.display()));
                     if let Some(s) = &mut self.jam {
                         s.code = code;
                     }
-                    self.toast("Someone was removed from the jam: it has a new code now".into());
                 }
                 JamEv::Kicked => return self.jam_leave(Some("You were removed from the jam".into())),
                 JamEv::Ended(e) | JamEv::Failed(e) => return self.jam_leave(Some(e)),
@@ -475,7 +550,7 @@ impl App {
         }
     }
 
-    fn jam_opened(&mut self, jam: Jam, code: Code, lan: bool, me: SenderId, opening: bool) {
+    fn jam_opened(&mut self, jam: Jam, code: Code, server: Option<String>, me: SenderId, opening: bool) {
         let saved = SavedQueue::of(self);
         // songs follow each other without a gap: a crossfade would start them apart
         self.audio.send(AudioCmd::SetTransition(Transition { mode: TransitionMode::Off, seconds: self.cfg.crossfade_secs }));
@@ -484,11 +559,11 @@ impl App {
             jam,
             me,
             code,
-            lan,
+            server,
             room: Arc::new(Room::new()),
             clock: ClockView::default(),
             follower: Follower::new(),
-            engine: EngineState::default(),
+            engine: EngineState { out_latency: Duration::from_millis(u64::from(self.out_latency_ms)), ..EngineState::default() },
             saved: saved.clone(),
             counter: 0,
             reconnecting: false,
@@ -563,7 +638,7 @@ impl App {
             }
             state.hold_until = None;
             state.follower = Follower::new();
-            state.engine = EngineState::default();
+            state.engine = EngineState { out_latency: state.engine.out_latency, ..EngineState::default() };
         }
         #[cfg(debug_assertions)]
         if state.engine.playing && state.drift_logged.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1)) {
@@ -571,7 +646,8 @@ impl App {
                 if let Some(room_then) = state.clock.room_now(at) {
                     #[allow(clippy::cast_precision_loss, reason = "a debug line")]
                     let expected = pos + (i128::from(room_then) - i128::from(*anchor)) as f64 / 1e6;
-                    log::debug!("jam drift {:+.1} ms", (expected - heard) * 1000.0);
+                    // (with the moment on the system's monotonic clock: instances on one machine compare)
+                    log::debug!("jam drift {:+.1} ms, heard {heard:.4} at {at:?}", (expected - heard) * 1000.0);
                     state.drift_logged = Some(now);
                 }
             }
@@ -589,7 +665,7 @@ impl App {
         match action {
             Action::Load { track, pos } => {
                 let Some(state) = &mut self.jam else { return };
-                state.engine = EngineState::default();
+                state.engine = EngineState { out_latency: state.engine.out_latency, ..EngineState::default() };
                 let current = state.room.current().map(|e| e.id);
                 if let Some(idx) = current.and_then(|c| state.room.queue.iter().position(|e| e.id == c)).filter(|i| self.queue.get(*i).is_some_and(|t| t.id == track.id)) {
                     self.queue_index = idx;
@@ -692,6 +768,7 @@ impl App {
         let loading = self.loading.is_some();
         let out_ms = self.out_latency_ms;
         let Some(state) = self.jam.as_mut() else { return };
+        state.engine.out_latency = Duration::from_millis(u64::from(out_ms));
         if !loading {
             // headphones that lag play it later than the device says
             state.engine.timing = Some((position, shifted(audible_at, offset, false)));
@@ -707,6 +784,30 @@ impl App {
 mod tests {
     use super::*;
     use crate::jam::room::Entry;
+
+    #[test]
+    fn an_empty_server_means_the_local_network() {
+        assert!(matches!(place_of("  "), Where::Lan));
+        assert!(matches!(place_of(" jam.example.org:7743 "), Where::Server(s) if s == "jam.example.org:7743"));
+    }
+
+    #[test]
+    fn the_invitation_says_where() {
+        let code = Code::from_bytes([7; 10]);
+        let shown = code.display();
+        assert_eq!(invitation(&code, None), format!("Oxytide jam: {shown}"));
+        assert_eq!(invitation(&code, Some("10.0.0.2:7743")), format!("Oxytide jam: {shown} · server 10.0.0.2:7743"));
+    }
+
+    #[test]
+    fn names_are_cut_by_characters() {
+        let mut name = "Zoë".repeat(20);
+        clip_chars(&mut name, 32);
+        assert_eq!(name.chars().count(), 32);
+        let mut short = "Ann".to_string();
+        clip_chars(&mut short, 32);
+        assert_eq!(short, "Ann");
+    }
 
     fn track(id: u64) -> Track {
         Track { id, title: format!("t{id}"), duration: 100, ..Track::default() }

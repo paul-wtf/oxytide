@@ -15,6 +15,11 @@ pub const DRIFT_LOCKOUT: Duration = Duration::from_secs(3);
 /// Buffered audio that counts as ready (s). The spec says 2 s, but a deck's ring holds only about
 /// one second at 96 kHz; the stream keeps loading ahead of it anyway.
 pub const READY_SECS: f64 = 0.5;
+/// A parked engine starts on the room's moment if it is at least the output's latency and this
+/// much away (the audio thread takes the word at its next buffer).
+const PARKED_SLACK: Duration = Duration::from_millis(20);
+/// The output's latency before the engine has said it (as slow as most outputs).
+const UNKNOWN_LATENCY: Duration = Duration::from_millis(100);
 /// A start or correction is planned at least this far ahead: the engine rebuilds its deck for it,
 /// and a start it is not ready for would land late.
 pub const START_MARGIN: Duration = Duration::from_millis(400);
@@ -58,6 +63,8 @@ pub struct EngineState {
     pub reopened: bool,
     /// The engine has no song (it played to the end, or was stopped).
     pub idle: bool,
+    /// How long the output takes to play what it is given.
+    pub out_latency: Duration,
 }
 
 #[derive(Default)]
@@ -168,7 +175,9 @@ impl Follower {
                 // a start the engine has time to get ready for: at the room's moment, or a margin on
                 // (none if it waits at that very spot already: then it only has to let go)
                 let parked = !engine.playing && self.parked == Some((id, pos.to_bits()));
-                let ready_in = if parked { Duration::ZERO } else { START_MARGIN };
+                // (the output still needs its own time: what it is given now is heard that much later)
+                let latency = if engine.out_latency.is_zero() { UNKNOWN_LATENCY } else { engine.out_latency };
+                let ready_in = if parked { latency + PARKED_SLACK } else { START_MARGIN };
                 let margin_us = u64::try_from(START_MARGIN.as_micros()).unwrap_or(0);
                 let start = match clock.to_instant(*at) {
                     Some(when) if when >= now + ready_in => Action::StartAt { at: when, pos: *pos },
@@ -531,10 +540,37 @@ mod tests {
         // engine waits at that very spot already
         let room_now = c.room_now(now).unwrap();
         r.play = Play::Playing { entry: (ME, 1), pos: 3.0, at: room_now + 50_000 };
-        let s = starts(&f.step(&r, &c, &buffered(1), now));
+        let mut e = buffered(1);
+        e.out_latency = Duration::from_millis(25);
+        let s = starts(&f.step(&r, &c, &e, now));
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].1, 3.0);
         assert!(s[0].0.duration_since(now).abs_diff(Duration::from_millis(50)) <= Duration::from_micros(2));
+    }
+
+    #[test]
+    fn a_parked_start_sooner_than_the_output_can_play_is_moved_on() {
+        let mut r = room(2);
+        let c = clock(0);
+        let now = Instant::now();
+        preparing(&mut r, 1, 3.0);
+        let mut f = Follower::new();
+        f.step(&r, &c, &engine(None), now);
+        let room_now = c.room_now(now).unwrap();
+        r.play = Play::Playing { entry: (ME, 1), pos: 3.0, at: room_now + 50_000 };
+        // the output plays 80 ms after it is given something: 50 ms from now is too soon
+        let mut e = buffered(1);
+        e.out_latency = Duration::from_millis(80);
+        let s = starts(&f.step(&r, &c, &e, now));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].0, now + START_MARGIN);
+        assert!((s[0].1 - 3.35).abs() < 1e-6);
+        // nothing known about the output yet: as slow as most
+        let mut g = Follower::new();
+        preparing(&mut r, 1, 3.0);
+        g.step(&r, &c, &engine(None), now);
+        r.play = Play::Playing { entry: (ME, 1), pos: 3.0, at: room_now + 50_000 };
+        assert_eq!(starts(&g.step(&r, &c, &buffered(1), now))[0].0, now + START_MARGIN);
     }
 
     #[test]
@@ -547,7 +583,9 @@ mod tests {
         f.step(&r, &c, &engine(Some(1)), now);
         let room_now = c.room_now(now).unwrap();
         r.play = Play::Playing { entry: (ME, 1), pos: 42.0, at: room_now + 60_000 };
-        let s = starts(&f.step(&r, &c, &buffered(1), now));
+        let mut e = buffered(1);
+        e.out_latency = Duration::from_millis(25);
+        let s = starts(&f.step(&r, &c, &e, now));
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].1, 42.0);
     }

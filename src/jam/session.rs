@@ -75,7 +75,6 @@ pub enum JamCmd {
     Op(Op),
     /// The own output's latency and the local offset changed (ms).
     Latency { output_ms: u32, offset_ms: i32 },
-    #[allow(dead_code, reason = "the jam panel sends it (next step)")]
     Kick(SenderId),
     Leave,
     /// Close the connection the hard way, as a broken network would.
@@ -884,9 +883,9 @@ impl<'a> Session<'a> {
             Op::Kicked { sender: gone } if from_creator && gone == self.me => self.todo.push(Todo::Kicked),
             Op::Rekey { sealed } if from_creator && sender != self.me => {
                 let public = self.room.member(sender).map(|m| m.public);
-                let code = sealed
-                    .iter()
-                    .find(|(s, _)| *s == self.me)
+                // none for this member: it is the one removed (it was told so just before)
+                let Some(mine) = sealed.iter().find(|(s, _)| *s == self.me) else { return };
+                let code = Some(mine)
                     .zip(public)
                     .and_then(|((_, data), public)| self.identity.open_from(&public, data))
                     .and_then(|b| <[u8; 10]>::try_from(b.as_slice()).ok())

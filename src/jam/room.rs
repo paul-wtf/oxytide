@@ -183,9 +183,11 @@ impl Room {
     }
 
     /// The longest way to anyone's ears, plus a margin: how far ahead starts are planned (µs).
+    /// How far ahead a start is set: the slowest output's latency, and time for the word to reach
+    /// everyone through the relay and be acted on.
     pub fn lead_us(&self) -> u64 {
         let slowest = self.present().map(|m| u64::from(m.latency_ms)).max().unwrap_or(0);
-        (slowest * 1000 + 30_000).min(500_000)
+        (slowest * 1000 + 250_000).min(1_000_000)
     }
 
     pub fn joined(&mut self, seq: u64, _server_no: u32) {
@@ -659,11 +661,12 @@ mod tests {
     #[test]
     fn the_lead_follows_the_slowest_member_within_bounds() {
         let mut t = T::new(2);
-        assert_eq!(t.room.lead_us(), 10_000 + 30_000);
+        // the slowest output, and the time the word takes to reach everyone and be acted on
+        assert_eq!(t.room.lead_us(), 10_000 + 250_000);
         t.op(1, Op::Latency { ms: 250 }, 0);
-        assert_eq!(t.room.lead_us(), 250_000 + 30_000);
+        assert_eq!(t.room.lead_us(), 250_000 + 250_000);
         t.op(1, Op::Latency { ms: 3000 }, 0);
-        assert_eq!(t.room.lead_us(), 500_000);
+        assert_eq!(t.room.lead_us(), 1_000_000);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 mod eq_view;
 mod jam;
+mod jam_view;
 mod settings_kit;
 mod settings_view;
 mod themes_ui;
@@ -99,6 +100,7 @@ enum SettingsTab {
     Downloads,
     Appearance,
     Discord,
+    Jam,
     Scrobbling,
     Overlay,
     System,
@@ -107,6 +109,9 @@ enum SettingsTab {
 }
 
 const LIKED_UUID: &str = "liked";
+
+/// A song in a jam that does not play here.
+const JAM_UNAVAILABLE: &str = "This song isn't available for you, the others keep listening";
 
 /// A track as the overlay API describes it.
 fn overlay_brief(t: &Track) -> crate::overlay::Brief {
@@ -166,6 +171,12 @@ enum Dialog {
     },
     Delete { uuid: String, title: String },
     Create { text: String },
+    /// Join a jam: the code as typed, the server (empty: the local network), why it failed last.
+    JamJoin { code: String, server: String, error: Option<String> },
+    /// A name to go by in jams, asked before the first one; then what was asked for.
+    JamName { name: String, then: jam::JamIntent },
+    /// The creator removes someone (asked first).
+    JamKick { sender: crate::jam::seal::SenderId, name: String },
 }
 
 /// What the update check and installation are doing.
@@ -381,8 +392,10 @@ pub struct App {
     /// The upcoming track handed to the audio engine: (queue index, shuffle position, track id).
     preload: Option<(usize, Option<usize>, u64)>,
     /// A jam being opened or joined (and whether this app opens it), and the jam once it is on.
-    jam_pending: Option<(crate::jam::Jam, bool)>,
+    jam_pending: Option<jam::Pending>,
     jam: Option<Box<jam::JamState>>,
+    /// The queue panel shows the jam instead of the queue.
+    jam_tab: bool,
     /// How long the output takes to play what it is given (ms), as the engine last said.
     out_latency_ms: u32,
     /// Preloading failed: not again before this moment.
@@ -614,6 +627,7 @@ impl App {
             preload: None,
             preload_retry: None,
             jam_pending: None,
+            jam_tab: false,
             jam: None,
             out_latency_ms: 0,
             now_open: false,
@@ -1224,7 +1238,7 @@ impl App {
         if self.in_jam() {
             // the room goes on without it here, and on to the next song if nobody can play it
             self.jam_failed();
-            self.toast(format!("Can't play “{title}” ({message})"));
+            self.toast(JAM_UNAVAILABLE.into());
             return;
         }
         self.stream_failures += 1;
@@ -1514,6 +1528,7 @@ impl App {
             // the room goes on without it here
             self.loading = None;
             self.jam_failed();
+            self.toast(JAM_UNAVAILABLE.into());
             return;
         }
         if self.offline {
@@ -2847,6 +2862,8 @@ impl App {
         let mut open_rewind = false;
         let mut open_winamp = false;
         let mut logout = false;
+        let (mut open_jam, mut start_jam, mut join_jam) = (false, false, false);
+        let (in_jam, connecting) = (self.in_jam(), self.jam_connecting());
         let area = egui::Area::new(egui::Id::new("profile_menu"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-ui::GAP, self.avatar_rect.bottom() + 8.0))
@@ -2881,6 +2898,14 @@ impl App {
                                 open_rewind = true;
                             }
                         }
+                        if in_jam {
+                            open_jam = menu_item(ui, icons::USERS_THREE, "Jam").clicked();
+                        } else if connecting {
+                            ui.add_enabled_ui(false, |ui| menu_item(ui, icons::USERS_THREE, "Connecting to the jam…"));
+                        } else {
+                            start_jam = menu_item(ui, icons::USERS_THREE, "Start a jam").clicked();
+                            join_jam = menu_item(ui, icons::SIGN_IN, "Join a jam").clicked();
+                        }
                         if menu_item(ui, icons::GEAR, "Settings").clicked() {
                             open_settings = true;
                         }
@@ -2912,6 +2937,16 @@ impl App {
         } else if logout {
             self.profile_menu_open = false;
             self.logout();
+        } else if open_jam {
+            self.profile_menu_open = false;
+            self.queue_open = true;
+            self.jam_tab = true;
+        } else if start_jam {
+            self.profile_menu_open = false;
+            self.jam_begin(jam::JamIntent::Start);
+        } else if join_jam {
+            self.profile_menu_open = false;
+            self.dialog = Some(Dialog::JamJoin { code: String::new(), server: self.cfg.jam_server.clone(), error: None });
         } else if clicked_away {
             self.profile_menu_open = false;
         }
@@ -3059,6 +3094,7 @@ impl App {
         let want_queue: bool;
         let mut want_mute = false;
         let mut want_now = false;
+        let mut want_jam = false;
         let cover_rect: egui::Rect;
         let mut player_action: Option<(Track, TrackAction)> = None;
         let mut new_volume: Option<f32> = None;
@@ -3116,10 +3152,16 @@ impl App {
                 }
                 let mut meta = Vec::new();
                 match self.cfg.transition {
-                    TransitionMode::Crossfade => meta.push(format!("CROSSFADE {:.1} s", self.cfg.crossfade_secs)),
-                    TransitionMode::Off => {}
+                    // (a jam plays without one)
+                    TransitionMode::Crossfade if !self.in_jam() => meta.push(format!("CROSSFADE {:.1} s", self.cfg.crossfade_secs)),
+                    TransitionMode::Crossfade | TransitionMode::Off => {}
                 }
-                if !meta.is_empty() {
+                if let Some(n) = self.jam_people() {
+                    let text = RichText::new(format!("{}  JAM · {n} LISTENING", icons::USERS_THREE)).size(10.5).color(accent());
+                    let jam = ui.add(egui::Label::new(text).sense(egui::Sense::click()).truncate());
+                    pointer_on_hover(&jam);
+                    want_jam |= jam.on_hover_text("Open the jam").clicked();
+                } else if !meta.is_empty() {
                     ui.add(egui::Label::new(RichText::new(meta.join("  ·  ")).size(10.5).color(accent())).truncate());
                 }
             });
@@ -3272,6 +3314,10 @@ impl App {
         }
         if want_now {
             self.now_open = !self.now_open;
+        }
+        if want_jam {
+            self.queue_open = true;
+            self.jam_tab = true;
         }
         if let Some((track, action)) = player_action {
             self.apply_track_action(track, action);
@@ -3777,6 +3823,7 @@ impl App {
         let frame = ui::card().fill(ui::panel_solid()).inner_margin(egui::Margin::same(20));
         let mut keep: Option<Dialog> = None;
         let mut confirm: Option<Dialog> = None;
+        let mut jam_done = None;
         let modal = egui::Modal::new(egui::Id::new("dialog_modal"))
             .frame(frame)
             .show(ctx, |ui| {
@@ -3911,12 +3958,18 @@ impl App {
                             keep = Some(Dialog::Delete { uuid, title });
                         }
                     }
+                    d @ (Dialog::JamJoin { .. } | Dialog::JamName { .. } | Dialog::JamKick { .. }) => {
+                        (keep, jam_done) = self.jam_dialog(ui, d);
+                    }
                 }
             });
         if modal.should_close() {
             keep = None;
         }
         self.dialog = keep;
+        if let Some(done) = jam_done {
+            self.jam_done(done);
+        }
         match confirm {
             Some(Dialog::Edit { uuid, title, description, cover, remove, .. }) => {
                 let title = title.trim().to_string();
@@ -3973,7 +4026,8 @@ impl App {
             Some(Dialog::Create { text }) => {
                 self.net.send(Cmd::CreatePlaylist { title: text.trim().to_string() });
             }
-            None => {}
+            // (the jam's dialogs decide through `jam_done`)
+            Some(Dialog::JamJoin { .. } | Dialog::JamName { .. } | Dialog::JamKick { .. }) | None => {}
         }
     }
 
@@ -4859,9 +4913,21 @@ impl App {
         let mut act: Option<Act> = None;
         let mut close = false;
 
+        let in_jam = self.in_jam();
+        let mut tab = None;
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new("Queue").strong().size(18.0));
+            if in_jam {
+                // the jam has a tab of its own next to the queue
+                if ui::pill(ui, "Queue", !self.jam_tab, 64.0).clicked() {
+                    tab = Some(false);
+                }
+                if ui::pill(ui, &format!("{}  Jam", icons::USERS_THREE), self.jam_tab, 64.0).clicked() {
+                    tab = Some(true);
+                }
+            } else {
+                ui.label(RichText::new("Queue").strong().size(18.0));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
                 pointer_on_hover(&resp);
@@ -4871,6 +4937,16 @@ impl App {
             });
         });
         ui.add_space(8.0);
+        if let Some(t) = tab {
+            self.jam_tab = t;
+        }
+        if in_jam && self.jam_tab {
+            self.jam_panel(ui);
+            if close {
+                self.queue_open = false;
+            }
+            return;
+        }
 
         let upcoming = self.upcoming();
         let mut want = Vec::new();
@@ -4881,7 +4957,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 if let Some(track) = &self.current {
                     queue_heading(ui, "Now playing", None);
-                    queue_row(ui, &self.textures, track, true, &mut want);
+                    queue_row(ui, &self.textures, track, true, self.jam_added_now().as_deref(), &mut want);
                 }
                 if upcoming.is_empty() {
                     ui.add_space(14.0);
@@ -4896,7 +4972,7 @@ impl App {
                 }
                 for &idx in upcoming.iter().take(150) {
                     let Some(track) = self.queue.get(idx) else { continue };
-                    match queue_row(ui, &self.textures, track, false, &mut want) {
+                    match queue_row(ui, &self.textures, track, false, self.jam_added_by(idx).as_deref(), &mut want) {
                         QueueClick::Play => act = Some(Act::Jump(idx)),
                         QueueClick::Remove => act = Some(Act::Remove(idx)),
                         QueueClick::None => {}
@@ -6094,10 +6170,11 @@ fn queue_row(
     textures: &Textures,
     track: &Track,
     current: bool,
+    added_by: Option<&str>,
     want: &mut Vec<String>,
 ) -> QueueClick {
     let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 50.0),
+        egui::vec2(ui.available_width(), if added_by.is_some() { 62.0 } else { 50.0 }),
         if current { egui::Sense::hover() } else { egui::Sense::click() },
     );
     let hovered = ui.rect_contains_pointer(rect);
@@ -6130,6 +6207,9 @@ fn queue_row(
     let title = RichText::new(&track.title).size(14.0);
     child.add(egui::Label::new(if current { title.color(accent()).strong() } else { title }).truncate());
     child.add(egui::Label::new(RichText::new(track.artist_name()).size(12.0).color(TEXT_DIM)).truncate());
+    if let Some(name) = added_by {
+        child.add(egui::Label::new(RichText::new(format!("added by {name}")).size(10.5).color(TEXT_DIM)).truncate());
+    }
 
     let mut result = QueueClick::None;
     if !current && hovered {
@@ -6997,6 +7077,7 @@ mod debug_shot {
                     Ok("overlay") => super::SettingsTab::Overlay,
                     Ok("system") => super::SettingsTab::System,
                     Ok("downloads") => super::SettingsTab::Downloads,
+                    Ok("jam") => super::SettingsTab::Jam,
                     Ok("shortcuts") => super::SettingsTab::Shortcuts,
                     Ok("account") => super::SettingsTab::Account,
                     _ => self.settings_tab,
@@ -7013,6 +7094,13 @@ mod debug_shot {
                 self.now_open = self.shot.now;
                 self.queue_open = self.shot.queue;
                 self.profile_menu_open = self.shot.profile;
+                // `OXYTIDE_SHOT_JAMTAB`: the queue panel on its jam tab (once a jam is on)
+                self.jam_tab = std::env::var_os("OXYTIDE_SHOT_JAMTAB").is_some();
+                match std::env::var("OXYTIDE_SHOT_DIALOG").as_deref() {
+                    Ok("jamjoin") => self.dialog = Some(super::Dialog::JamJoin { code: "7K3M-Q9XA-B2CD-".into(), server: self.cfg.jam_server.clone(), error: None }),
+                    Ok("jamname") => self.dialog = Some(super::Dialog::JamName { name: String::new(), then: super::jam::JamIntent::Start }),
+                    _ => {}
+                }
                 if let Some(open) = self.shot.sidebar {
                     // only for this run; not saved
                     self.cfg.sidebar_expanded = open;

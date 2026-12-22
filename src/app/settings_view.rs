@@ -42,6 +42,7 @@ const PAGES: [(&str, &[Page]); 3] = [
             (SettingsTab::Discord, icons::DISCORD_LOGO, "Discord"),
             (SettingsTab::Scrobbling, icons::VINYL_RECORD, "Scrobbling"),
             (SettingsTab::Overlay, icons::BROADCAST, "Overlay & API"),
+            (SettingsTab::Jam, icons::USERS_THREE, "Jam"),
         ],
     ),
     (
@@ -135,6 +136,7 @@ impl App {
             SettingsTab::Downloads => self.downloads_page(ui),
             SettingsTab::Appearance => self.appearance_page(ui),
             SettingsTab::Discord => self.discord_page(ui),
+            SettingsTab::Jam => self.jam_page(ui),
             SettingsTab::Overlay => self.overlay_page(ui),
             SettingsTab::System => self.system_page(ui),
             SettingsTab::Shortcuts => shortcuts_page(ui),
