@@ -23,6 +23,7 @@ use crate::discord::{Discord, DiscordCmd};
 use crate::scrobble::{ScrobbleCmd, ScrobbleEv, Service};
 use crate::eq::EqShared;
 use crate::link;
+use crate::nav::shuffle_with;
 use crate::model::{format_duration, Album, Artist, ArtistPage, CreditGroup, ImportTrack, Lyrics, Playlist, SearchResults, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
 use crate::ui::{
@@ -6560,17 +6561,6 @@ fn shot_clicks(input: &mut egui::RawInput) {
         _ => {}
     }
     STEP.store(step + 1, Ordering::Relaxed);
-}
-
-/// Put `order` in a random order (Fisher-Yates, driven by `seed`).
-fn shuffle_with(order: &mut [usize], mut seed: u64) {
-    for i in (1..order.len()).rev() {
-        seed = seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let j = (seed >> 33) as usize % (i + 1);
-        order.swap(i, j);
-    }
 }
 
 /// How the songs of an open playlist or album are ordered.

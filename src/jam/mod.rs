@@ -6,3 +6,4 @@
 pub mod code;
 pub mod seal;
 pub mod clock;
+pub mod room;

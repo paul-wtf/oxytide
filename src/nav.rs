@@ -74,6 +74,17 @@ impl Nav<'_> {
     }
 }
 
+/// Put `order` in a random order (Fisher-Yates, driven by `seed`).
+pub fn shuffle_with<T>(order: &mut [T], mut seed: u64) {
+    for i in (1..order.len()).rev() {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let j = (seed >> 33) as usize % (i + 1);
+        order.swap(i, j);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
