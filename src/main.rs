@@ -40,6 +40,7 @@ mod fsx;
 mod http;
 mod import;
 mod ipc;
+mod jam;
 #[cfg(target_os = "linux")]
 mod kwin;
 mod link;
