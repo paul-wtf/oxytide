@@ -322,14 +322,21 @@ fn replace_running(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Unpack the zip of `Oxytide.app` next to the running bundle and swap the two. The running
-/// program keeps its files while its bundle is moved and deleted.
 #[cfg(target_os = "macos")]
 fn replace_running(bytes: &[u8]) -> Result<()> {
-    if bytes.len() < 1_000_000 || !bytes.starts_with(b"PK\x03\x04") {
+    if bytes.len() < 1_000_000 {
         bail!("The downloaded file is not a zip of the app");
     }
-    let target = target_path()?;
+    replace_bundle(&target_path()?, bytes)
+}
+
+/// Unpack the zip of `Oxytide.app` next to the bundle `target` and swap the two. The running
+/// program keeps its files while its bundle is moved and deleted.
+#[cfg(target_os = "macos")]
+fn replace_bundle(target: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if !bytes.starts_with(b"PK\x03\x04") {
+        bail!("The downloaded file is not a zip of the app");
+    }
     let dir = target.parent().ok_or_else(|| anyhow!("no folder"))?;
     let zip = dir.join(".oxytide-update.zip");
     let staging = dir.join(".oxytide-update");
@@ -348,11 +355,14 @@ fn replace_running(bytes: &[u8]) -> Result<()> {
         let _ = std::fs::remove_dir_all(&staging);
         bail!("The download does not hold Oxytide.app");
     }
-    let old = old_path(&target);
+    let old = old_path(target);
     let _ = std::fs::remove_dir_all(&old);
-    std::fs::rename(&target, &old).context("Could not move the old app aside")?;
-    if let Err(e) = std::fs::rename(&fresh, &target) {
-        let _ = std::fs::rename(&old, &target);
+    if let Err(e) = std::fs::rename(target, &old) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(anyhow!(e).context("Could not move the old app aside"));
+    }
+    if let Err(e) = std::fs::rename(&fresh, target) {
+        let _ = std::fs::rename(&old, target);
         let _ = std::fs::remove_dir_all(&staging);
         return Err(anyhow!(e).context("Could not put the new app in place"));
     }
@@ -454,6 +464,55 @@ mod tests {
         assert_eq!(bundle("/Applications/Oxytide/Contents/MacOS/oxytide"), None);
         assert_eq!(bundle("/x.app/Contents/Resources/oxytide"), None);
         assert_eq!(bundle("oxytide"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn swaps_the_app_bundle() {
+        let root = std::env::temp_dir().join(format!("oxytide-bundle-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bundle = |dir: &std::path::Path, version: &str| {
+            let exe = dir.join("Oxytide.app/Contents/MacOS/oxytide");
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(exe, version).unwrap();
+        };
+        let new = root.join("new");
+        bundle(&new, "new");
+        let zip = root.join("new.zip");
+        let zipped = std::process::Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(new.join("Oxytide.app"))
+            .arg(&zip)
+            .status()
+            .unwrap();
+        assert!(zipped.success());
+        let apps = root.join("Applications");
+        // a renamed copy keeps its name
+        std::fs::create_dir_all(&apps).unwrap();
+        bundle(&root.join("old"), "old");
+        let target = apps.join("Oxytide 2.app");
+        std::fs::rename(root.join("old/Oxytide.app"), &target).unwrap();
+
+        replace_bundle(&target, &std::fs::read(&zip).unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(target.join("Contents/MacOS/oxytide")).unwrap(), "new");
+        let mut left: Vec<_> = std::fs::read_dir(&apps).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["Oxytide 2.app"]);
+
+        // a zip without the app changes nothing
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("readme.txt"), "x").unwrap();
+        let bad = root.join("bad.zip");
+        std::process::Command::new("/usr/bin/ditto").args(["-c", "-k"]).arg(&other).arg(&bad).status().unwrap();
+        let err = replace_bundle(&target, &std::fs::read(&bad).unwrap()).unwrap_err();
+        assert!(format!("{err:#}").contains("does not hold"));
+        assert!(replace_bundle(&target, b"<html>not found</html>").is_err());
+        assert_eq!(std::fs::read_to_string(target.join("Contents/MacOS/oxytide")).unwrap(), "new");
+        let mut left: Vec<_> = std::fs::read_dir(&apps).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["Oxytide 2.app"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
