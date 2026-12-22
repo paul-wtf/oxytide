@@ -1,0 +1,151 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds every download and puts them into a draft release of that tag, with
+# SHA256SUMS. Write the notes there and publish it: only then do the apps' update checks see it.
+# Run it by hand (Actions → Release → Run workflow) to build without a release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The tag matches the version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag=${GITHUB_REF_NAME#v}
+          for manifest in Cargo.toml jam-proto/Cargo.toml jam-server/Cargo.toml; do
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -n 1)
+            echo "$manifest: $version"
+            [[ $version == "$tag" ]] || { echo "::error file=$manifest::version $version, but the tag is $GITHUB_REF_NAME"; exit 1; }
+          done
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --workspace --locked
+      # a lint that a newer Clippy brings must not hold up a tagged release: it shows, it does not stop
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        continue-on-error: true
+
+  linux:
+    needs: check
+    # its glibc (2.39) is the oldest the program then needs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked
+      - run: scripts/build-appimage.sh target/release/oxytide
+      - name: Smoke test
+        run: |
+          file target/release/oxytide out/linux/oxytide-x86_64.AppImage
+          out/linux/oxytide-x86_64.AppImage --appimage-offset
+          cp target/release/oxytide out/linux/oxytide-linux-x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: |
+            out/linux/oxytide-linux-x86_64
+            out/linux/oxytide-x86_64.AppImage
+          if-no-files-found: error
+
+  windows:
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # g++ for the H.264 decoder, windres for the icon (see build.rs)
+      - run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+      - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked --target x86_64-pc-windows-gnu
+      - run: |
+          mkdir -p out/windows
+          cp target/x86_64-pc-windows-gnu/release/oxytide.exe out/windows/oxytide-windows-x86_64.exe
+          file out/windows/oxytide-windows-x86_64.exe
+          ! x86_64-w64-mingw32-objdump -p out/windows/oxytide-windows-x86_64.exe | grep -i 'DLL Name: libstdc++'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: out/windows/oxytide-windows-x86_64.exe
+          if-no-files-found: error
+
+  macos:
+    needs: check
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: scripts/build-macos.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: out/macos/oxytide-macos-universal.zip
+          if-no-files-found: error
+
+  jam-server:
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.14.1
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-zigbuild
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: scripts/build-jam-server.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jam-server
+          path: out/jam-server/
+          if-no-files-found: error
+
+  release:
+    needs: [linux, windows, macos, jam-server]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -- * | sort -k 2 > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        # a release written beforehand for this tag gets the files; otherwise a new draft
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --title "$GITHUB_REF_NAME" --notes ""
+          fi
