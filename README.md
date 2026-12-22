@@ -3,13 +3,13 @@
 <h1 align="center">Oxytide</h1>
 
 <p align="center">
-  <b>A fast, native TIDAL client for Linux and Windows.</b><br>
+  <b>A fast, native TIDAL client for Linux, Windows and macOS.</b><br>
   Written in Rust. No Electron, no web view: one small program.
 </p>
 
 <p align="center">
   <a href="https://github.com/wildesPepega/oxytide/releases/latest"><img src="https://img.shields.io/github/v/release/wildesPepega/oxytide?label=release&color=a6e3a1" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20Windows-89b4fa" alt="Linux and Windows">
+  <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-89b4fa" alt="Linux, Windows and macOS">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-f5c2e7" alt="GPL-3.0"></a>
 </p>
 
@@ -46,7 +46,7 @@
 
 **On your desktop**
 
-- **Media keys and media widgets** (MPRIS on Linux, the media overlay on Windows), a tray icon, and `tidal:` / `spotify:` links that open in the app.
+- **Media keys and media widgets** (MPRIS on Linux, the media overlay on Windows, Now Playing on macOS), a tray or menu bar icon, and `tidal:` / `spotify:` links that open in the app.
 - **Discord Rich Presence** with cover, progress and texts of your own.
 - **Stream overlay:** a now-playing card for OBS and a small local JSON API.
 - **Updates itself:** it checks GitHub for new releases and installs them after verifying their checksum.
@@ -61,17 +61,19 @@
 
 ## Install
 
-**Linux:** one line, no root needed:
+**Linux and macOS:** one line, no root needed:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/wildesPepega/oxytide/main/install.sh | bash
 ```
 
-This puts the latest release in `~/.local/bin/oxytide` and adds a menu entry, the icon and the link handler. It needs ALSA (`libasound`), which every desktop distribution has. You can also use the AppImage from the [latest release](https://github.com/wildesPepega/oxytide/releases/latest) instead: make it executable (`chmod +x oxytide-x86_64.AppImage`), then start it.
+On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu entry, the icon and the link handler. It needs ALSA (`libasound`), which every desktop distribution has. You can also use the AppImage from the [latest release](https://github.com/wildesPepega/oxytide/releases/latest) instead: make it executable (`chmod +x oxytide-x86_64.AppImage`), then start it.
 
 **Windows:** download `oxytide-windows-x86_64.exe` from the [latest release](https://github.com/wildesPepega/oxytide/releases/latest) and run it. On its first start it installs itself to `%LOCALAPPDATA%\Programs\Oxytide`, with a Start menu entry and an entry in *Installed apps*. To keep it where it is (on a USB stick, say), put an empty `portable.txt` next to it.
 
-**Signing in:** Oxytide shows a code and opens TIDAL's login page in your browser; confirm there, and you are in. Your password never touches Oxytide, and your login stays on your computer (`settings.json` in `~/.config/oxytide/` or `%APPDATA%\oxytide\`).
+**macOS** (11 or newer, Apple silicon and Intel): the same line as on Linux puts `Oxytide.app` in your Applications folder. You can also download `oxytide-macos-universal.zip` from the [latest release](https://github.com/wildesPepega/oxytide/releases/latest) and drag `Oxytide.app` to Applications. Oxytide is not notarized by Apple, so macOS refuses the downloaded app on its first start: open *System Settings → Privacy & Security* and click *Open Anyway* next to Oxytide (once; updates install without asking). The install line does not need this step.
+
+**Signing in:** Oxytide shows a code and opens TIDAL's login page in your browser; confirm there, and you are in. Your password never touches Oxytide, and your login stays on your computer (`settings.json` in `~/.config/oxytide/`, `%APPDATA%\oxytide\` or `~/Library/Application Support/oxytide/`).
 
 <details>
 <summary><b>Command line</b></summary>
@@ -99,9 +101,11 @@ cd oxytide
 cargo build --release
 ```
 
-The program ends up in `target/release/oxytide`; `oxytide --register` adds the menu entry. On Linux you need the ALSA development headers (`libasound2-dev` or `alsa-lib`). Windows builds are cross-compiled with `cargo build --release --target x86_64-pc-windows-gnu` (MinGW).
+The program ends up in `target/release/oxytide`; `oxytide --register` adds the menu entry. On Linux you need the ALSA development headers (`libasound2-dev` or `alsa-lib`). Windows builds are cross-compiled with `cargo build --release --target x86_64-pc-windows-gnu` (MinGW). On a Mac, `scripts/build-macos.sh` builds `Oxytide.app` into `out/macos/` (it needs rustup and the Xcode command line tools).
 
-Debug builds have a demo mode with made-up music: `OXYTIDE_DEMO=1`. Use throwaway `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_DATA_HOME` with it, so your own settings stay untouched.
+How a release is made: [docs/releasing.md](docs/releasing.md).
+
+Debug builds have a demo mode with made-up music: `OXYTIDE_DEMO=1`. Use throwaway `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_DATA_HOME` with it (on macOS a throwaway `HOME`), so your own settings stay untouched.
 
 </details>
 
