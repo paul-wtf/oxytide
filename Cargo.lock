@@ -1954,6 +1954,12 @@ dependencies = [
 [[package]]
 name = "jam-server"
 version = "1.2.0"
+dependencies = [
+ "env_logger",
+ "jam-proto",
+ "log",
+ "tokio",
+]
 
 [[package]]
 name = "jiff"

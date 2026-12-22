@@ -11,3 +11,7 @@ name = "oxytide-jam-server"
 path = "src/main.rs"
 
 [dependencies]
+jam-proto = { path = "../jam-proto" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "macros", "time"] }
+log = "0.4"
+env_logger = "0.11"
