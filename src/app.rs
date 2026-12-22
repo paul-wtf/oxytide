@@ -1105,6 +1105,8 @@ impl App {
                     });
                 }
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
+                // only jams look at these
+                AudioEv::Timing { .. } | AudioEv::Buffered { .. } => {}
                 AudioEv::Ended => {
                     if self.loading.is_none() {
                         self.advance(true);

@@ -5,13 +5,77 @@
 //! ring buffers, and a deck it is done with is handed back to the engine to be dropped there.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::eq::{EqChain, EqShared};
 use crate::transition::equal_power;
+
+/// The moment output times are counted from (see [`OutClock`]); set before any stream starts.
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+pub fn epoch() -> Instant {
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// When the output plays what: written by the callback once per buffer, read by the engine to
+/// start a song on an exact frame and to date the position it reports.
+///
+/// Measured on 2026-12-22 (`PipeWire` through ALSA's default device, 44.1 kHz, 1024-sample
+/// buffers): cpal reports the playback instant 27–39 ms after the callback, which fits the buffer
+/// plus the sound server's quantum. Where a host reports nothing (0), a buffer's length stands in.
+#[derive(Default)]
+pub struct OutClock {
+    /// Odd while the callback writes (a sequence lock: readers retry, nobody waits).
+    gen: AtomicU64,
+    frames: AtomicU64,
+    at_ns: AtomicU64,
+    latency_ns: AtomicU64,
+    buffer: AtomicU64,
+}
+
+/// One reading of an [`OutClock`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockSnap {
+    /// Output frames before this buffer: the index of its first frame.
+    pub frames: u64,
+    /// When the callback ran, in ns after [`epoch`]; 0 before the first one.
+    pub at_ns: u64,
+    /// From the callback to the moment its first frame is heard (0: not reported).
+    pub latency_ns: u64,
+    /// Frames in the buffer.
+    pub buffer: u64,
+}
+
+impl OutClock {
+    fn write(&self, s: ClockSnap) {
+        self.gen.fetch_add(1, Ordering::AcqRel);
+        self.frames.store(s.frames, Ordering::Relaxed);
+        self.at_ns.store(s.at_ns, Ordering::Relaxed);
+        self.latency_ns.store(s.latency_ns, Ordering::Relaxed);
+        self.buffer.store(s.buffer, Ordering::Relaxed);
+        self.gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn read(&self) -> ClockSnap {
+        loop {
+            let before = self.gen.load(Ordering::Acquire);
+            let s = ClockSnap {
+                frames: self.frames.load(Ordering::Relaxed),
+                at_ns: self.at_ns.load(Ordering::Relaxed),
+                latency_ns: self.latency_ns.load(Ordering::Relaxed),
+                buffer: self.buffer.load(Ordering::Relaxed),
+            };
+            if before.is_multiple_of(2) && self.gen.load(Ordering::Acquire) == before {
+                return s;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
 
 /// One deck as the mixer sees it.
 pub struct Slot {
@@ -69,6 +133,9 @@ pub enum MixCmd {
     Unqueue,
     /// Once the current deck has played `at` frames, fade into the queued one over `frames`.
     Crossfade { at: u64, frames: u32 },
+    /// Stay paused until output frame `at` (see [`OutClock`]), then play: a start on an exact
+    /// frame. A `Pause` takes it back.
+    ResumeAt(u64),
     /// Stop all decks.
     Clear,
     Pause(bool),
@@ -105,9 +172,40 @@ struct Mixer {
     eq: EqChain,
     /// Frames of the current deck taken in this callback (published at its end).
     taken: u64,
+    /// Output frames so far.
+    index: u64,
+    resume_at: Option<u64>,
+    clock: Arc<OutClock>,
 }
 
 impl Mixer {
+    fn new(cmds: rtrb::Consumer<MixCmd>, events: rtrb::Producer<MixEv>, volume: Arc<AtomicU32>, gate: Arc<AtomicBool>, eq: EqChain, clock: Arc<OutClock>) -> Self {
+        Self {
+            cmds,
+            events,
+            current: None,
+            queued: None,
+            fading: None,
+            spare: [None, None, None, None],
+            crossfade: None,
+            paused: false,
+            pause_gain: 0.0,
+            volume,
+            gate,
+            eq,
+            taken: 0,
+            index: 0,
+            resume_at: None,
+            clock,
+        }
+    }
+
+    /// A callback begins: its buffer of `buffer` frames is heard `latency_ns` after now
+    /// (`at_ns` after the epoch).
+    fn stamp(&self, at_ns: u64, latency_ns: u64, buffer: u64) {
+        self.clock.write(ClockSnap { frames: self.index, at_ns, latency_ns, buffer });
+    }
+
     fn retire(&mut self, slot: Slot) {
         if let Err(rtrb::PushError::Full(MixEv::Done(slot))) = self.events.push(MixEv::Done(slot)) {
             if let Some(free) = self.spare.iter_mut().find(|s| s.is_none()) {
@@ -167,7 +265,14 @@ impl Mixer {
                         self.retire(slot);
                     }
                 }
-                MixCmd::Pause(p) => self.paused = p,
+                MixCmd::Pause(p) => {
+                    self.paused = p;
+                    self.resume_at = None;
+                }
+                MixCmd::ResumeAt(at) => {
+                    self.paused = true;
+                    self.resume_at = Some(at);
+                }
                 MixCmd::Level { id, level } => {
                     for slot in [&mut self.current, &mut self.queued, &mut self.fading].into_iter().flatten() {
                         if slot.id == id {
@@ -204,6 +309,12 @@ impl Mixer {
     /// One output frame.
     #[allow(clippy::float_cmp, reason = "the ramp is clamped to its target, so it reaches it exactly")]
     fn frame(&mut self) -> [f32; 2] {
+        let i = self.index;
+        self.index += 1;
+        if self.resume_at.is_some_and(|at| i >= at) {
+            self.resume_at = None;
+            self.paused = false;
+        }
         let mut mix = [0.0f32; 2];
         let target = if self.paused || !self.gate.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
         if self.pause_gain != target {
@@ -278,6 +389,7 @@ pub struct Output {
     pub gate: Arc<AtomicBool>,
     /// The device disappeared or its callback stopped making progress.
     pub broken: Arc<AtomicBool>,
+    pub clock: Arc<OutClock>,
 }
 
 impl Output {
@@ -309,21 +421,10 @@ impl Output {
         let volume = Arc::new(AtomicU32::new(volume.to_bits()));
         let gate = Arc::new(AtomicBool::new(true));
         let broken = Arc::new(AtomicBool::new(false));
-        let mixer = Mixer {
-            cmds: cmd_rx,
-            events: ev_tx,
-            current: None,
-            queued: None,
-            fading: None,
-            spare: [None, None, None, None],
-            crossfade: None,
-            paused: false,
-            pause_gain: 0.0,
-            volume: volume.clone(),
-            gate: gate.clone(),
-            eq: EqChain::new(eq.clone(), rate),
-            taken: 0,
-        };
+        let clock = Arc::new(OutClock::default());
+        // set before the callback can ask for it, so that it never initialises it there
+        let _ = epoch();
+        let mixer = Mixer::new(cmd_rx, ev_tx, volume.clone(), gate.clone(), EqChain::new(eq.clone(), rate), clock.clone());
         let channels = usize::from(config.channels).max(1);
         let stream = match format {
             cpal::SampleFormat::F32 => build::<f32>(device, config, channels, mixer, broken.clone()),
@@ -334,7 +435,7 @@ impl Output {
         }?;
         stream.play().context("starting the output stream")?;
         log::info!("audio output opened: {config:?}, {format}");
-        Ok(Self { _stream: stream, rate, format, cmds: cmd_tx, events: ev_rx, volume, gate, broken })
+        Ok(Self { _stream: stream, rate, format, cmds: cmd_tx, events: ev_rx, volume, gate, broken, clock })
     }
 
     pub fn send(&mut self, cmd: MixCmd) {
@@ -357,8 +458,13 @@ where
     device
         .build_output_stream(
             config,
-            move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+            move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
                 reset.store(0, Ordering::Relaxed);
+                let stamp = info.timestamp();
+                let latency_ns = stamp.playback.duration_since(&stamp.callback).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(0));
+                // set when the stream was opened, so this only reads it
+                let at_ns = EPOCH.get().map_or(0, |e| u64::try_from(Instant::now().saturating_duration_since(*e).as_nanos()).unwrap_or(0).max(1));
+                mixer.stamp(at_ns, latency_ns, (out.len() / channels) as u64);
                 mixer.commands();
                 for frame in out.chunks_exact_mut(channels) {
                     let [l, r] = mixer.frame();
@@ -469,4 +575,71 @@ fn output_keeps_consuming_frames() {
     std::thread::sleep(std::time::Duration::from_secs(2));
     let frames = played.load(Ordering::Relaxed) - before;
     assert!(frames.abs_diff(u64::from(rate) * 2) < u64::from(rate) / 5, "{frames} frames in two seconds at {rate} Hz");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mixer without a device, with a deck of `frames` frames of full-scale samples.
+    fn mixer(frames: usize) -> (Mixer, rtrb::Producer<MixCmd>, Arc<OutClock>) {
+        let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(64);
+        let (ev_tx, _ev_rx) = rtrb::RingBuffer::new(64);
+        let clock = Arc::new(OutClock::default());
+        let eq = crate::eq::EqShared::new(crate::eq::EqSettings::default());
+        let mut m = Mixer::new(cmd_rx, ev_tx, Arc::new(AtomicU32::new(1.0f32.to_bits())), Arc::new(AtomicBool::new(true)), EqChain::new(eq, 48_000), clock.clone());
+        let (mut producer, consumer) = rtrb::RingBuffer::new(frames * 2);
+        for _ in 0..frames * 2 {
+            let _ = producer.push(0.5f32);
+        }
+        let status = Arc::new(crate::audio::decode::Status::default());
+        let slot = Slot::new(1, consumer, Arc::new(AtomicU64::new(0)), status, 1.0);
+        // the ring buffer keeps its producer alive for as long as the test needs the samples
+        std::mem::forget(producer);
+        let mut tx = cmd_tx;
+        let _ = tx.push(MixCmd::Pause(true));
+        let _ = tx.push(MixCmd::Start(slot));
+        m.commands();
+        (m, tx, clock)
+    }
+
+    #[test]
+    fn resume_at_starts_on_the_exact_frame() {
+        let (mut m, mut tx, _) = mixer(8192);
+        let _ = tx.push(MixCmd::ResumeAt(1000));
+        let mut first = None;
+        for i in 0..4 * 512 {
+            if i % 512 == 0 {
+                m.commands();
+            }
+            m.frame();
+            // the first frame taken from the deck (what is heard comes out of the equalizer's
+            // look-ahead limiter a constant 2 ms later)
+            if m.taken > 0 && first.is_none() {
+                first = Some(i);
+            }
+        }
+        assert_eq!(first, Some(1000));
+    }
+
+    #[test]
+    fn pausing_drops_a_planned_start() {
+        let (mut m, mut tx, _) = mixer(8192);
+        let _ = tx.push(MixCmd::ResumeAt(100));
+        let _ = tx.push(MixCmd::Pause(true));
+        m.commands();
+        assert!((0..1000).all(|_| m.frame()[0] == 0.0));
+    }
+
+    #[test]
+    fn each_callback_stamps_the_clock() {
+        let (mut m, _tx, clock) = mixer(8192);
+        m.stamp(1_000_000_000, 20_000_000, 512);
+        for _ in 0..512 {
+            m.frame();
+        }
+        m.stamp(1_010_000_000, 21_000_000, 512);
+        let s = clock.read();
+        assert_eq!(s, ClockSnap { frames: 512, at_ns: 1_010_000_000, latency_ns: 21_000_000, buffer: 512 });
+    }
 }

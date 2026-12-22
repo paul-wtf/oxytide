@@ -44,7 +44,7 @@ pub use decode::tests::wav as test_wav;
 #[cfg(test)]
 pub use stream::tests::serve as test_server;
 use decode::Feed;
-use output::{MixCmd, MixEv, Output, Slot};
+use output::{ClockSnap, MixCmd, MixEv, Output, Slot};
 
 /// How loud a song is mastered (from TIDAL), for volume normalization.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -120,6 +120,9 @@ pub enum AudioCmd {
     Toggle,
     Stop,
     Seek(f64),
+    /// Play from `pos` (s) so that it is heard at `at`: a start on an exact frame (jams).
+    #[allow(dead_code, reason = "jams send it; wired into the app in a later step")]
+    StartAt { at: Instant, pos: f64 },
     SetVolume(f32),
     ListDevices,
     SetDevice(String),
@@ -154,6 +157,12 @@ pub enum AudioEv {
         duration: f64,
     },
     Paused(bool),
+    /// With every `Progress` while playing: `position` is heard at `audible_at`.
+    #[allow(dead_code, reason = "jams read it; wired into the app in a later step")]
+    Timing { position: f64, audible_at: Instant },
+    /// While the current track waits paused: how much of it is buffered (s), and whether all of it.
+    #[allow(dead_code, reason = "jams read it; wired into the app in a later step")]
+    Buffered { track_id: u64, secs: f64, complete: bool },
     /// The next track could not be prepared.
     PreloadFailed { track_id: u64 },
     Ended,
@@ -195,7 +204,7 @@ struct Events(Sender<AudioEv>);
 impl Events {
     fn send(&self, ev: AudioEv) {
         // the position: the window shows it moving by itself and picks this up with its next frame
-        let quiet = matches!(ev, AudioEv::Progress { .. });
+        let quiet = matches!(ev, AudioEv::Progress { .. } | AudioEv::Timing { .. } | AudioEv::Buffered { .. });
         let _ = self.0.send(ev);
         if quiet {
             crate::wake::nudge();
@@ -306,6 +315,9 @@ struct Engine {
     paused: bool,
     next_id: u64,
     last_progress: Instant,
+    /// A start on an exact frame that waits for the current deck to reach the mixer.
+    start_at: Option<Instant>,
+    last_buffered: Instant,
 }
 
 impl Engine {
@@ -326,6 +338,8 @@ impl Engine {
             paused: false,
             next_id: 0,
             last_progress: Instant::now(),
+            start_at: None,
+            last_buffered: Instant::now(),
         }
     }
 
@@ -500,6 +514,37 @@ impl Engine {
         };
         self.send(MixCmd::Pause(paused));
         self.send(MixCmd::Start(slot));
+        if let Some(at) = self.start_at.take() {
+            self.resume_at(at, rate);
+        }
+    }
+
+    /// Play from `pos` so that it is heard at `at`.
+    fn start_at(&mut self, at: Instant, pos: f64, ev: &Events) {
+        let Some(cur) = &self.cur else { return };
+        let rate = self.output.as_ref().map(|o| o.rate).filter(|_| cur.held.is_none());
+        let off = rate.is_none_or(|r| (cur.position(r) - pos).abs() > 0.02);
+        self.paused = true;
+        self.send(MixCmd::Pause(true));
+        if off {
+            self.seek(pos, ev);
+        }
+        match self.output.as_ref().map(|o| o.rate).filter(|_| self.cur.as_ref().is_some_and(|c| c.held.is_none())) {
+            Some(rate) => self.resume_at(at, rate),
+            // the deck is not in the mixer yet: it starts this way once it is (see start_current)
+            None => self.start_at = Some(at),
+        }
+        ev.send(AudioEv::Paused(false));
+    }
+
+    fn resume_at(&mut self, at: Instant, rate: u32) {
+        let Some(snap) = self.output.as_ref().map(|o| o.clock.read()) else { return };
+        if snap.latency_ns == 0 && snap.at_ns > 0 {
+            log::debug!("the output reports no latency, a buffer's length stands in");
+        }
+        let frame = target_frame(snap, output::epoch(), at, rate, Instant::now());
+        self.paused = false;
+        self.send(MixCmd::ResumeAt(frame));
     }
 
     fn queue_next(&mut self) {
@@ -647,7 +692,22 @@ impl Engine {
             if let Some(cur) = &self.cur {
                 if cur.announce.is_none() {
                     self.last_progress = Instant::now();
-                    ev.send(AudioEv::Progress { position: cur.position(rate), duration: cur.duration() });
+                    let position = cur.position(rate);
+                    ev.send(AudioEv::Progress { position, duration: cur.duration() });
+                    if let Some(audible_at) = self.output.as_ref().and_then(|o| heard_at(o.clock.read(), output::epoch(), rate)) {
+                        ev.send(AudioEv::Timing { position, audible_at });
+                    }
+                }
+            }
+        }
+        if self.paused && self.last_buffered.elapsed() >= Duration::from_millis(100) {
+            if let Some(cur) = &self.cur {
+                let deck_rate = cur.out_rate.load(Ordering::Acquire);
+                if deck_rate > 0 {
+                    self.last_buffered = Instant::now();
+                    #[allow(clippy::cast_precision_loss, reason = "a ring holds a few hundred thousand frames")]
+                    let secs = cur.feed.status.filled() as f64 / f64::from(deck_rate);
+                    ev.send(AudioEv::Buffered { track_id: cur.req.track.id, secs, complete: cur.feed.status.finished() });
                 }
             }
         }
@@ -702,6 +762,7 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
             }
         }
         AudioCmd::Pause => {
+            engine.start_at = None;
             if engine.cur.is_some() {
                 engine.paused = true;
                 engine.send(MixCmd::Pause(true));
@@ -709,6 +770,7 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
             }
         }
         AudioCmd::Toggle => {
+            engine.start_at = None;
             if engine.cur.is_some() {
                 engine.paused = !engine.paused;
                 let paused = engine.paused;
@@ -719,6 +781,7 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
         AudioCmd::Halt => engine.clear(),
         AudioCmd::Stop => engine.release_output(),
         AudioCmd::Seek(pos) => engine.seek(pos, ev),
+        AudioCmd::StartAt { at, pos } => engine.start_at(at, pos, ev),
         AudioCmd::SetVolume(v) => {
             engine.volume = v;
             if let Some(out) = &engine.output {
@@ -898,4 +961,83 @@ fn startup_leaves_audio_devices_alone() {
     let transition = Transition { mode: transition::TransitionMode::Off, seconds: 0.0 };
     audio_thread(&rx, &Events(events), 1.0, String::new(), EqShared::new(crate::eq::EqSettings::default()), transition, Normalize::Off);
     assert!(received.try_iter().next().is_none());
+}
+
+/// The latency of an output reading: as reported, or a buffer's length if nothing was (ns).
+fn latency_ns(snap: ClockSnap, rate: u32) -> u64 {
+    if snap.latency_ns > 0 {
+        snap.latency_ns
+    } else {
+        snap.buffer.saturating_mul(1_000_000_000) / u64::from(rate.max(1))
+    }
+}
+
+fn frames_in(d: Duration, rate: u32) -> u64 {
+    u64::try_from(d.as_nanos() * u128::from(rate) / 1_000_000_000).unwrap_or(u64::MAX)
+}
+
+/// The output frame that is heard at `at`; a moment already past is the next frame.
+fn target_frame(snap: ClockSnap, epoch: Instant, at: Instant, rate: u32, now: Instant) -> u64 {
+    if snap.at_ns == 0 {
+        // no callback yet: the first one comes about now
+        return frames_in(at.saturating_duration_since(now), rate);
+    }
+    let first_heard = epoch + Duration::from_nanos(snap.at_ns + latency_ns(snap, rate));
+    snap.frames + frames_in(at.saturating_duration_since(first_heard), rate)
+}
+
+/// When the end of the last callback's buffer (where a deck's position stands) is heard.
+fn heard_at(snap: ClockSnap, epoch: Instant, rate: u32) -> Option<Instant> {
+    if snap.at_ns == 0 {
+        return None;
+    }
+    let buffer_ns = snap.buffer.saturating_mul(1_000_000_000) / u64::from(rate.max(1));
+    Some(epoch + Duration::from_nanos(snap.at_ns + latency_ns(snap, rate) + buffer_ns))
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use crate::audio::output::ClockSnap;
+
+    #[test]
+    fn start_at_converts_instants_to_frames() {
+        let epoch = Instant::now();
+        let snap = ClockSnap { frames: 48_000, at_ns: 1_000_000_000, latency_ns: 20_000_000, buffer: 960 };
+        let at = epoch + Duration::from_millis(1520);
+        assert_eq!(target_frame(snap, epoch, at, 48_000, Instant::now()), 48_000 + 24_000);
+    }
+
+    #[test]
+    fn timing_without_timestamps_falls_back() {
+        let epoch = Instant::now();
+        // no latency reported: a buffer's worth (960 frames = 20 ms) stands in
+        let snap = ClockSnap { frames: 48_000, at_ns: 1_000_000_000, latency_ns: 0, buffer: 960 };
+        let at = epoch + Duration::from_millis(1520);
+        assert_eq!(target_frame(snap, epoch, at, 48_000, Instant::now()), 48_000 + 24_000);
+    }
+
+    #[test]
+    fn a_start_in_the_past_is_now() {
+        let epoch = Instant::now();
+        let snap = ClockSnap { frames: 48_000, at_ns: 1_000_000_000, latency_ns: 20_000_000, buffer: 960 };
+        assert_eq!(target_frame(snap, epoch, epoch, 48_000, Instant::now()), 48_000);
+    }
+
+    #[test]
+    fn before_the_first_callback_the_start_counts_from_now() {
+        let now = Instant::now();
+        let snap = ClockSnap::default();
+        let at = now + Duration::from_millis(500);
+        assert_eq!(target_frame(snap, now, at, 48_000, now), 24_000);
+    }
+
+    #[test]
+    fn heard_positions_are_dated() {
+        let epoch = Instant::now();
+        // the deck is 10 s in at the end of the last callback's buffer
+        let snap = ClockSnap { frames: 48_000, at_ns: 1_000_000_000, latency_ns: 20_000_000, buffer: 960 };
+        assert_eq!(heard_at(snap, epoch, 48_000), Some(epoch + Duration::from_millis(1040)));
+        assert_eq!(heard_at(ClockSnap::default(), epoch, 48_000), None);
+    }
 }

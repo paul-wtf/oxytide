@@ -3,7 +3,7 @@
 //! second ahead of what is heard. When the ring is full it waits; the output callback never waits
 //! for it.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -100,6 +100,8 @@ pub struct Status {
     ready: OnceLock<Ready>,
     /// Every frame of the track is in the ring.
     finished: AtomicBool,
+    /// Frames in the ring after the decoder's last write.
+    filled: AtomicU64,
     failed: Mutex<Option<String>>,
 }
 
@@ -110,6 +112,12 @@ impl Status {
 
     pub fn finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
+    }
+
+    /// Frames waiting in the ring as of the decoder's last write (it stops writing while the
+    /// ring is full, so a paused deck that is ready shows a full ring).
+    pub fn filled(&self) -> u64 {
+        self.filled.load(Ordering::Relaxed)
     }
 
     pub fn failed(&self) -> Option<String> {
@@ -356,6 +364,8 @@ impl Job {
                 from = n * 2;
             }
             out.push(&stereo[from..], &mut self.ring, &self.stop)?;
+            let waiting = self.ring.buffer().capacity() - self.ring.slots();
+            status.filled.store((waiting / 2) as u64, Ordering::Relaxed);
         }
         out.finish(&mut self.ring, &self.stop)?;
         status.finished.store(true, Ordering::Release);
