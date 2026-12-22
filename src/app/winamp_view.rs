@@ -702,6 +702,7 @@ impl App {
         if self.shot.play {
             target = std::array::from_fn(|b| (13.0 - b as f32 * 0.45 + ((b * 7) % 5) as f32).clamp(1.0, 16.0));
         }
+        #[allow(clippy::needless_range_loop, reason = "four arrays move in step")]
         for b in 0..BARS {
             view.bars[b] = if target[b] > view.bars[b] { target[b] } else { (view.bars[b] - dt * 45.0).max(target[b]) };
             if view.bars[b] >= view.peaks[b] {
