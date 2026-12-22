@@ -74,12 +74,16 @@ impl OutClock {
     }
 
     /// Reads with `f` what the callback changes (a deck's position) and the clock of the same
-    /// buffer. Never waits for long: a callback takes a few hundred microseconds.
+    /// buffer. Never waits for long: a callback takes a few hundred microseconds, and one that
+    /// never ended (its thread died) is given up on after a moment.
     pub fn read_with<T>(&self, f: impl Fn() -> T) -> (T, ClockSnap) {
+        const GIVE_UP: std::time::Duration = std::time::Duration::from_millis(50);
+        let began = Instant::now();
         loop {
             let before = self.gen.load(Ordering::Acquire);
-            if !before.is_multiple_of(2) {
-                std::hint::spin_loop();
+            let late = began.elapsed() > GIVE_UP;
+            if !before.is_multiple_of(2) && !late {
+                std::thread::yield_now();
                 continue;
             }
             let value = f();
@@ -90,7 +94,7 @@ impl OutClock {
                 buffer: self.buffer.load(Ordering::Relaxed),
             };
             std::sync::atomic::fence(Ordering::Acquire);
-            if self.gen.load(Ordering::Relaxed) == before {
+            if self.gen.load(Ordering::Relaxed) == before || late {
                 return (value, s);
             }
         }
@@ -698,6 +702,15 @@ mod tests {
         }
         // the last buffer began at frame 512
         assert_eq!(clock.read(), ClockSnap { frames: 512, at_ns: 1_010_000_000, latency_ns: 21_000_000, buffer: 512 });
+    }
+
+    #[test]
+    fn a_callback_that_never_ended_does_not_hang_the_reader() {
+        let clock = OutClock::default();
+        clock.begin();
+        let began = std::time::Instant::now();
+        let _ = clock.read();
+        assert!(began.elapsed() < std::time::Duration::from_millis(500));
     }
 
     #[test]

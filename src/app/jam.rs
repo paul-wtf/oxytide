@@ -176,6 +176,16 @@ fn summary(action: &Action) -> String {
     }
 }
 
+/// The code (and server) from a pasted invitation (see `invitation`); `None` for anything else.
+pub(super) fn read_invitation(text: &str) -> Option<(Code, Option<String>)> {
+    let rest = text.trim().strip_prefix("Oxytide jam:")?;
+    let (code, server) = match rest.split_once("· server") {
+        Some((code, server)) => (code, Some(server.trim().to_string()).filter(|s| !s.is_empty())),
+        None => (rest, None),
+    };
+    Some((Code::parse(code.trim())?, server))
+}
+
 /// At most `max` characters of `text`.
 pub(super) fn clip_chars(text: &mut String, max: usize) {
     if let Some((cut, _)) = text.char_indices().nth(max) {
@@ -813,6 +823,17 @@ mod tests {
     fn an_empty_server_means_the_local_network() {
         assert!(matches!(place_of("  "), Where::Lan));
         assert!(matches!(place_of(" jam.example.org:7743 "), Where::Server(s) if s == "jam.example.org:7743"));
+    }
+
+    #[test]
+    fn a_pasted_invitation_is_read_back() {
+        let code = Code::from_bytes([7; 10]);
+        let (c, server) = read_invitation(&invitation(&code, Some("jam.example.org:7743"))).unwrap();
+        assert_eq!((c, server.as_deref()), (code.clone(), Some("jam.example.org:7743")));
+        let (c, server) = read_invitation(&format!("  {}\n", invitation(&code, None))).unwrap();
+        assert_eq!((c, server), (code.clone(), None));
+        assert!(read_invitation(&code.display()).is_none(), "a bare code is not an invitation");
+        assert!(read_invitation("Oxytide jam: nonsense").is_none());
     }
 
     #[test]

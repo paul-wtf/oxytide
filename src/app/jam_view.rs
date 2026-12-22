@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, RichText, Ui};
 
-use super::jam::{clip_chars, invitation, JamIntent};
+use super::jam::{clip_chars, invitation, read_invitation, JamIntent};
 use super::settings_kit::{divider, note, page_header, row, row_below, section};
 use super::{pointer_on_hover, App, Dialog, TEXT_DIM};
 use crate::config::JAM_OFFSET_MAX_MS;
@@ -63,6 +63,11 @@ impl App {
                 ui.add_space(8.0);
                 caption(ui, "Code");
                 let field = ui::glass_input(ui, egui::Id::new("jam_code"), &mut code, "XXXX-XXXX-XXXX-XXXX", f32::INFINITY, 1, 16.0);
+                // a whole invitation pasted in: the code goes here, the server below
+                if let Some((c, s)) = read_invitation(&code) {
+                    code = c.display();
+                    server = s.unwrap_or_default();
+                }
                 let parsed = Code::parse(&code);
                 if !code.trim().is_empty() {
                     let (icon, text, color) = match parsed {
