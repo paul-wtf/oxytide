@@ -295,6 +295,8 @@ impl App {
                     "The sound server runs at {}. PipeWire takes a song at its own rate when that rate is listed in default.clock.allowed-rates; Oxytide then plays it unconverted.",
                     khz(signal.out_rate)
                 ));
+            } else if cfg!(target_os = "macos") {
+                note(ui, &format!("macOS mixes at {}. The device's format in Audio MIDI Setup sets that rate.", khz(signal.out_rate)));
             } else {
                 note(ui, &format!("Windows mixes at {}. The device's format in the Windows sound settings sets that rate.", khz(signal.out_rate)));
             }
@@ -925,15 +927,19 @@ impl App {
         section(ui, "Desktop", |ui| {
             let mut media = self.cfg.media_keys;
             if switch_row(ui, &mut media, "Media keys and media controls",
-                "Control Oxytide with your media keys and show the current track in your desktop's media widgets (KDE, GNOME, Waybar, playerctl …) or the Windows media overlay.") {
+                "Control Oxytide with your media keys and show the current track in your desktop's media widgets (KDE, GNOME, Waybar, playerctl …), the Windows media overlay or Now Playing on macOS.") {
                 self.cfg.media_keys = media;
                 self.system.set_media(media);
                 self.touch();
             }
             divider(ui);
             let mut tray = self.cfg.tray;
-            if switch_row(ui, &mut tray, "Show tray icon",
-                "Left click shows or hides the window, right click opens the menu. On Linux this works with KDE, Waybar, XFCE and other bars with StatusNotifier support; GNOME needs the “AppIndicator and KStatusNotifierItem Support” extension.") {
+            let help = if cfg!(target_os = "macos") {
+                "An icon in the menu bar; a click opens its menu."
+            } else {
+                "Left click shows or hides the window, right click opens the menu. On Linux this works with KDE, Waybar, XFCE and other bars with StatusNotifier support; GNOME needs the “AppIndicator and KStatusNotifierItem Support” extension."
+            };
+            if switch_row(ui, &mut tray, if cfg!(target_os = "macos") { "Show icon in the menu bar" } else { "Show tray icon" }, help) {
                 self.cfg.tray = tray;
                 self.system.set_tray(tray);
                 if !tray && self.window_hidden {
@@ -943,20 +949,26 @@ impl App {
             }
             divider(ui);
             let mut close_to_tray = self.cfg.close_to_tray;
-            let help = if self.cfg.tray {
-                "Closing the window only hides Oxytide; the music keeps playing. “Quit” in the tray menu exits the app."
-            } else {
-                "Needs the tray icon."
+            let help = match (self.cfg.tray, cfg!(target_os = "macos")) {
+                (true, true) => "Closing the window only hides Oxytide; the music keeps playing. The Dock icon brings it back; “Quit” in the menu or Cmd+Q exits the app.",
+                (true, false) => "Closing the window only hides Oxytide; the music keeps playing. “Quit” in the tray menu exits the app.",
+                (false, true) => "Needs the icon in the menu bar.",
+                (false, false) => "Needs the tray icon.",
             };
-            let changed = ui.add_enabled_ui(self.cfg.tray, |ui| switch_row(ui, &mut close_to_tray, "Keep running in the tray when closed", help)).inner;
+            let label = if cfg!(target_os = "macos") { "Keep running when the window is closed" } else { "Keep running in the tray when closed" };
+            let changed = ui.add_enabled_ui(self.cfg.tray, |ui| switch_row(ui, &mut close_to_tray, label, help)).inner;
             if changed {
                 self.cfg.close_to_tray = close_to_tray;
                 self.touch();
             }
             divider(ui);
             let mut handler = self.cfg.link_handler;
-            if switch_row(ui, &mut handler, "Open spotify: and tidal: links in Oxytide",
-                "Browsers then ask whether to open such links in Oxytide. Normal web addresses (https://open.spotify.com/…, https://tidal.com/…) always open in the browser, as no app can intercept them – copy them into the search field instead.") {
+            let help = if cfg!(target_os = "macos") {
+                "Makes Oxytide the app for such links, also when TIDAL's or Spotify's app is installed; switched off, macOS chooses. Normal web addresses (https://open.spotify.com/…, https://tidal.com/…) always open in the browser, as no app can intercept them – copy them into the search field instead."
+            } else {
+                "Browsers then ask whether to open such links in Oxytide. Normal web addresses (https://open.spotify.com/…, https://tidal.com/…) always open in the browser, as no app can intercept them – copy them into the search field instead."
+            };
+            if switch_row(ui, &mut handler, "Open spotify: and tidal: links in Oxytide", help) {
                 self.cfg.link_handler = handler;
                 std::thread::spawn(move || crate::desktop::set_link_handler(handler));
                 self.touch();

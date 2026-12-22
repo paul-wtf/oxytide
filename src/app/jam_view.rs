@@ -18,7 +18,11 @@ use crate::ui::{self, icons};
 const NAME_MAX: usize = 32;
 const IP_NOTICE: &str = "Everyone in the jam, and the server if you use one, can see your IP address. Each person streams with their own TIDAL account.";
 const SERVER_HELP: &str = "Leave empty for the built-in server. To jam on your local network, clear the server when you start or join a jam. See docs/jam-server.md to run your own.";
-const FIREWALL_NOTICE: &str = "Windows may ask to allow Oxytide through the firewall.";
+const FIREWALL_NOTICE: &str = if cfg!(target_os = "macos") {
+    "macOS asks once whether Oxytide may find devices on your local network: allow it for jams on your network."
+} else {
+    "Windows may ask to allow Oxytide through the firewall."
+};
 const DIRECT_TITLE: &str = "Connect directly";
 const DIRECT_HELP: &str = "Your friends connect straight to you; the server only introduces you. Falls back to the server if your networks don't allow it.";
 const NEEDS_SERVER: &str = "Needs a server";
@@ -80,10 +84,10 @@ fn caption(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(12.0).color(TEXT_DIM));
 }
 
-/// Who sees what, and (on the local network, under Windows) the firewall.
+/// Who sees what, and (on the local network, under Windows and macOS) the system's permission.
 fn notices(ui: &mut Ui, lan: bool) {
     ui.add(egui::Label::new(RichText::new(IP_NOTICE).size(12.5).color(TEXT_DIM)).wrap());
-    if lan && cfg!(windows) {
+    if lan && cfg!(any(windows, target_os = "macos")) {
         ui.add(egui::Label::new(RichText::new(FIREWALL_NOTICE).size(12.5).color(TEXT_DIM)).wrap());
     }
 }
