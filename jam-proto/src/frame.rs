@@ -97,7 +97,7 @@ pub enum ToClient {
     Dial { id: u64 },
 }
 
-fn put_addr(out: &mut Vec<u8>, addr: &SocketAddrV4) {
+fn put_addr(out: &mut Vec<u8>, addr: SocketAddrV4) {
     out.extend_from_slice(&addr.ip().octets());
     out.extend_from_slice(&addr.port().to_be_bytes());
 }
@@ -257,7 +257,7 @@ impl ToClient {
                     Self::Peer { .. } => 19,
                     _ => 20,
                 });
-                put_addr(&mut out, addr);
+                put_addr(&mut out, *addr);
             }
             Self::Dial { id } => {
                 out.push(21);

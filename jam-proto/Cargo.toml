@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 log = "0.4"
+getrandom = "0.4"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

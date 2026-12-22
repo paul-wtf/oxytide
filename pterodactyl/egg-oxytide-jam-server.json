@@ -7,7 +7,7 @@
     "exported_at": "2026-12-22T00:00:00+00:00",
     "name": "Oxytide Jam Server",
     "author": "jam@oxytide.invalid",
-    "description": "Relay for Oxytide jams: friends listen to the same queue at the same time, each with their own TIDAL account. Everything in a room is end-to-end encrypted; the server only passes it on. Enter host:port of this server in Oxytide under Settings > Jam > Server.",
+    "description": "Relay for Oxytide jams: friends listen to the same queue at the same time, each with their own TIDAL account. Everything in a room is end-to-end encrypted; the server only passes it on. It needs TCP and UDP on its port. Enter host:port of this server in Oxytide under Settings > Jam > Server.",
     "features": null,
     "docker_images": {
         "Debian": "ghcr.io/parkervcp/yolks:debian"

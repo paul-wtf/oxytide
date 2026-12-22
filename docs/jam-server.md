@@ -28,7 +28,7 @@ chmod +x oxytide-jam-server-linux-x86_64
 ./oxytide-jam-server-linux-x86_64
 ```
 
-It listens on TCP port 7743. Options:
+It listens on port 7743, TCP and UDP (UDP is for direct jams, see below). Options:
 
 ```
 --listen ADDR      address to listen on, may be given more than once
@@ -43,11 +43,22 @@ rooms and connections there are.
 
 ## Reachable from outside
 
-- **Firewall:** allow TCP 7743, for example `sudo ufw allow 7743/tcp` or
-  `sudo firewall-cmd --add-port=7743/tcp --permanent && sudo firewall-cmd --reload`.
+- **Firewall:** allow TCP and UDP 7743, for example `sudo ufw allow 7743` or
+  `sudo firewall-cmd --add-port=7743/tcp --add-port=7743/udp --permanent && sudo firewall-cmd --reload`.
 - **At home behind a router:** forward TCP 7743 to the machine running the server. Many internet
   connections share one IPv4 address between customers (CGNAT, DS-Lite); then forwarding does not
   work over IPv4 and the server needs IPv6 or a small rented server (VPS).
+
+## Direct jams (beta)
+
+When whoever starts a jam turns on *Connect directly*, the jam lives on their computer and the
+server only introduces everyone: each app tells the server over UDP where it can be reached, and
+the apps then connect straight to each other. Where two networks don't allow that, the server
+carries the connection after all, the same way it carries a normal jam.
+
+The server has to see everyone's public address for this. If it runs in the same home network as
+the one who starts the jam, it sees a private address instead, and those jams always go through
+the server.
 
 ## As a service (systemd)
 

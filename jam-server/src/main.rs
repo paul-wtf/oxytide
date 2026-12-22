@@ -109,6 +109,14 @@ async fn run(args: Args) -> std::process::ExitCode {
         };
         if let Ok(a) = listener.local_addr() {
             log::info!("listening on {a}");
+            // the same port on UDP: probes for direct jams
+            match tokio::net::UdpSocket::bind(a).await {
+                Ok(udp) => {
+                    let r = relay.clone();
+                    tokio::spawn(async move { r.serve_udp(udp).await });
+                }
+                Err(e) => log::warn!("no direct jams on {a}: UDP is not available ({e})"),
+            }
         }
         let r = relay.clone();
         tokio::spawn(async move { r.serve(listener).await });
