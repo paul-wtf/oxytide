@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs the latest oxytide release for the current user (no root needed).
+# Installs the latest oxytide release for the current user (no root needed), on Linux and macOS.
 #   curl -fsSL https://raw.githubusercontent.com/wildesPepega/oxytide/main/install.sh | bash
 set -euo pipefail
 
@@ -7,10 +7,27 @@ REPO="wildesPepega/oxytide"
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 
-[ "$(uname -s)" = "Linux" ] || { echo "This installer is for Linux. Windows users: download the .exe from the releases page."; exit 1; }
+BASE="https://github.com/$REPO/releases/latest/download"
+
+if [ "$(uname -s)" = "Darwin" ]; then
+  # /Applications where the user may write there (admins), otherwise ~/Applications
+  APPS=/Applications
+  [ -w "$APPS" ] || APPS="$HOME/Applications"
+  mkdir -p "$APPS"
+  echo "Downloading Oxytide ..."
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fL --progress-bar -o "$tmp/oxytide.zip" "$BASE/oxytide-macos-universal.zip"
+  ditto -x -k "$tmp/oxytide.zip" "$tmp"
+  rm -rf "$APPS/Oxytide.app"
+  mv "$tmp/Oxytide.app" "$APPS/Oxytide.app"
+  echo "Installed to $APPS/Oxytide.app. Start it from Launchpad, Spotlight or the Finder."
+  exit 0
+fi
+
+[ "$(uname -s)" = "Linux" ] || { echo "This installer is for Linux and macOS. Windows users: download the .exe from the releases page."; exit 1; }
 [ "$(uname -m)" = "x86_64" ] || { echo "Only x86_64 builds are published."; exit 1; }
 
-BASE="https://github.com/$REPO/releases/latest/download"
 mkdir -p "$BIN_DIR" "$DATA_DIR/applications" "$DATA_DIR/icons/hicolor/256x256/apps"
 
 echo "Downloading oxytide ..."
