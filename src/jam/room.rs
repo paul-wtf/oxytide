@@ -129,7 +129,7 @@ impl Room {
         Self { epoch: 0, members: Vec::new(), creator: None, queue: Vec::new(), unshuffled: None, repeat: RepeatMode::Off, play: Play::Idle, last_seq: 0 }
     }
 
-    fn member(&self, sender: SenderId) -> Option<&Member> {
+    pub fn member(&self, sender: SenderId) -> Option<&Member> {
         self.members.iter().find(|m| m.sender == sender)
     }
 
@@ -327,7 +327,7 @@ impl Room {
         }
     }
 
-    fn forget(&mut self, gone: SenderId) {
+    pub fn forget(&mut self, gone: SenderId) {
         self.members.retain(|m| m.sender != gone);
         if self.creator == Some(gone) {
             self.creator = self.members.iter().min_by_key(|m| m.joined_seq).map(|m| m.sender);

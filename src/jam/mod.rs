@@ -8,3 +8,8 @@ pub mod seal;
 pub mod clock;
 pub mod room;
 pub mod follow;
+pub mod lan;
+pub mod session;
+
+#[allow(unused_imports, reason = "the app takes these up in a later step")]
+pub use session::{Jam, JamCmd, JamEv, Start, Where};

@@ -97,6 +97,13 @@ impl Clock {
         self.offset
     }
 
+    /// The relay's clock started anew (it was restarted): what was measured no longer holds.
+    pub fn forget(&mut self) {
+        self.samples.clear();
+        self.offset = None;
+        self.one_way_ms = None;
+    }
+
     /// Half the quickest round trip, in ms.
     pub fn one_way_ms(&self) -> Option<u32> {
         self.one_way_ms
