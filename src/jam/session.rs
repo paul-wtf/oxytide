@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 
 use jam_proto::frame::{read_frame, write_frame, ErrorKind, RoomId, ToClient, ToServer, DEFAULT_PORT, MAX_FRAME, PROTO_VERSION};
 use jam_proto::relay::{Limits, Relay};
-use tokio::io::AsyncWriteExt;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -275,8 +274,11 @@ impl Target {
     }
 }
 
+/// Where a session's messages go: a TCP socket, a QUIC stream or a tunnel.
+pub(super) type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+
 struct Conn {
-    writer: OwnedWriteHalf,
+    writer: Writer,
     frames: mpsc::Receiver<ToClient>,
     reader: JoinHandle<()>,
     member: u32,
@@ -302,7 +304,7 @@ enum Refused {
     Unreachable(String),
 }
 
-async fn read_into(mut r: OwnedReadHalf, tx: mpsc::Sender<ToClient>) {
+async fn read_into<R: AsyncRead + Send + Unpin + 'static>(mut r: R, tx: mpsc::Sender<ToClient>) {
     while let Ok(body) = read_frame(&mut r).await {
         let Some(msg) = ToClient::decode(&body) else {
             log::debug!("jam: the relay sent something unreadable");
@@ -322,7 +324,13 @@ async fn connect(to: &Target, room: RoomId, create: bool, clock: &Clock) -> Resu
         Err(_) => return Err(unreachable(&"no answer")),
     };
     let _ = stream.set_nodelay(true);
-    let (mut r, mut w) = stream.into_split();
+    let (r, w) = stream.into_split();
+    hello_over(r, Box::new(w), room, create, clock).await
+}
+
+/// Says hello over a connection already made and reads the answer.
+async fn hello_over<R: AsyncRead + Send + Unpin + 'static>(mut r: R, mut w: Writer, room: RoomId, create: bool, clock: &Clock) -> Result<(Conn, Welcome), Refused> {
+    let unreachable = |e: &dyn std::fmt::Display| Refused::Unreachable(e.to_string());
     let sent = clock.local_us(Instant::now());
     write_frame(&mut w, &ToServer::Hello { version: PROTO_VERSION, room, create }.encode()).await.map_err(|e| unreachable(&e))?;
     let body = match tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut r)).await {
