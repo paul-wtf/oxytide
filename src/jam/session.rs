@@ -233,6 +233,7 @@ fn refusal(r: &Refused) -> String {
         Refused::Said(ErrorKind::TooOld) => "This version of Oxytide is too old for the jam server".into(),
         Refused::Said(ErrorKind::TooNew) => "The jam server is too old for this version of Oxytide".into(),
         Refused::Said(ErrorKind::RateLimited) => "The jam server turned the connection away".into(),
+        Refused::Said(ErrorKind::HostTaken) => "Someone else already hosts this jam".into(),
         Refused::Unreachable(e) => format!("Could not reach the jam server ({e})"),
     }
 }
@@ -813,7 +814,14 @@ impl<'a> Session<'a> {
                 self.event(Event::Op { seq, from, sender, op });
             }
             ToClient::Error(kind) => log::warn!("jam: the relay says {kind:?}"),
-            ToClient::Welcome { .. } => {}
+            // only in a hello's answer, or to hosts and guests of a direct jam
+            ToClient::Welcome { .. }
+            | ToClient::Hosting { .. }
+            | ToClient::Hosted { .. }
+            | ToClient::Seen { .. }
+            | ToClient::Peer { .. }
+            | ToClient::Incoming { .. }
+            | ToClient::Dial { .. } => {}
         }
     }
 

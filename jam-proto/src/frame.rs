@@ -4,6 +4,7 @@
 //! The relay never sees what is played: `Send`/`Deliver` carry data sealed by the clients.
 
 use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -15,6 +16,28 @@ pub const DISCOVERY_PORT: u16 = 7744;
 
 /// Derived from the room code; the relay knows rooms only by it.
 pub type RoomId = [u8; 16];
+/// Random: names one introduction (a probe's sender), or proves who registered a hosted room.
+pub type Token = [u8; 16];
+
+/// A UDP probe: this and a token, nothing else. The server never answers one (no amplifier); it
+/// tells the address it saw over TCP.
+pub const PROBE_MAGIC: &[u8; 4] = b"OXP1";
+
+#[must_use]
+pub fn probe(token: &Token) -> [u8; 20] {
+    let mut p = [0u8; 20];
+    p[..4].copy_from_slice(PROBE_MAGIC);
+    p[4..].copy_from_slice(token);
+    p
+}
+
+/// The token of a probe, if `data` is exactly one.
+#[must_use]
+pub fn read_probe(data: &[u8]) -> Option<Token> {
+    let (magic, token) = data.split_first_chunk::<4>()?;
+    (magic == PROBE_MAGIC).then_some(())?;
+    token.try_into().ok()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -25,10 +48,12 @@ pub enum ErrorKind {
     TooOld,
     TooNew,
     RateLimited,
+    /// Someone else hosts this room.
+    HostTaken,
 }
 
 impl ErrorKind {
-    const ALL: [Self; 7] = [Self::NoSuchRoom, Self::RoomExists, Self::RoomFull, Self::ServerFull, Self::TooOld, Self::TooNew, Self::RateLimited];
+    const ALL: [Self; 8] = [Self::NoSuchRoom, Self::RoomExists, Self::RoomFull, Self::ServerFull, Self::TooOld, Self::TooNew, Self::RateLimited, Self::HostTaken];
 
     fn from_byte(b: u8) -> Option<Self> {
         Self::ALL.into_iter().find(|k| *k as u8 == b)
@@ -40,6 +65,13 @@ pub enum ToServer {
     Hello { version: u16, room: RoomId, create: bool },
     Send(Vec<u8>),
     Ping { client_time: u64 },
+    /// This connection controls `room`, which lives on the sender's computer. `claim` is the one
+    /// from an earlier `Hosting` (taking the room back after a drop), or zeros.
+    Host { room: RoomId, claim: Token },
+    /// A guest told `Hosted` could not get through directly: carry its bytes to the host.
+    Tunnel,
+    /// The host takes the tunnel it was told about in `Dial`.
+    Accept { id: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +83,23 @@ pub enum ToClient {
     Deliver { seq: u64, from: u32, data: Vec<u8> },
     Pong { client_time: u64, server_time: u64 },
     Error(ErrorKind),
+    /// To a host: it holds the room; `token` is for its probes, `claim` to take it back later.
+    Hosting { token: Token, claim: Token },
+    /// To a guest: the room lives on its host's computer; probe with `token` to be introduced.
+    Hosted { token: Token },
+    /// The address a probe came from.
+    Seen { addr: SocketAddrV4 },
+    /// To a guest: where its host is.
+    Peer { addr: SocketAddrV4 },
+    /// To a host: a guest at `addr` is trying to get through.
+    Incoming { addr: SocketAddrV4 },
+    /// To a host: a guest needs a tunnel; open a connection and say `Accept { id }`.
+    Dial { id: u64 },
+}
+
+fn put_addr(out: &mut Vec<u8>, addr: &SocketAddrV4) {
+    out.extend_from_slice(&addr.ip().octets());
+    out.extend_from_slice(&addr.port().to_be_bytes());
 }
 
 /// Reads fields off a body; every getter is `None` past its end.
@@ -73,6 +122,10 @@ impl Reader<'_> {
     }
     fn u64(&mut self) -> Option<u64> {
         self.take().map(u64::from_be_bytes)
+    }
+    fn addr(&mut self) -> Option<SocketAddrV4> {
+        let ip = Ipv4Addr::from(self.take::<4>()?);
+        Some(SocketAddrV4::new(ip, self.u16()?))
     }
     fn rest(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.0).to_vec()
@@ -103,6 +156,16 @@ impl ToServer {
                 out.push(3);
                 out.extend_from_slice(&client_time.to_be_bytes());
             }
+            Self::Host { room, claim } => {
+                out.push(4);
+                out.extend_from_slice(room);
+                out.extend_from_slice(claim);
+            }
+            Self::Tunnel => out.push(5),
+            Self::Accept { id } => {
+                out.push(6);
+                out.extend_from_slice(&id.to_be_bytes());
+            }
         }
         out
     }
@@ -125,6 +188,16 @@ impl ToServer {
             3 => {
                 let client_time = r.u64()?;
                 r.done(Self::Ping { client_time })
+            }
+            4 => {
+                let room = r.take::<16>()?;
+                let claim = r.take::<16>()?;
+                r.done(Self::Host { room, claim })
+            }
+            5 => r.done(Self::Tunnel),
+            6 => {
+                let id = r.u64()?;
+                r.done(Self::Accept { id })
             }
             _ => None,
         }
@@ -169,6 +242,27 @@ impl ToClient {
                 out.push(15);
                 out.push(*kind as u8);
             }
+            Self::Hosting { token, claim } => {
+                out.push(16);
+                out.extend_from_slice(token);
+                out.extend_from_slice(claim);
+            }
+            Self::Hosted { token } => {
+                out.push(17);
+                out.extend_from_slice(token);
+            }
+            Self::Seen { addr } | Self::Peer { addr } | Self::Incoming { addr } => {
+                out.push(match self {
+                    Self::Seen { .. } => 18,
+                    Self::Peer { .. } => 19,
+                    _ => 20,
+                });
+                put_addr(&mut out, addr);
+            }
+            Self::Dial { id } => {
+                out.push(21);
+                out.extend_from_slice(&id.to_be_bytes());
+            }
         }
         out
     }
@@ -203,6 +297,31 @@ impl ToClient {
             15 => {
                 let kind = ErrorKind::from_byte(r.u8()?)?;
                 r.done(Self::Error(kind))
+            }
+            16 => {
+                let token = r.take::<16>()?;
+                let claim = r.take::<16>()?;
+                r.done(Self::Hosting { token, claim })
+            }
+            17 => {
+                let token = r.take::<16>()?;
+                r.done(Self::Hosted { token })
+            }
+            18 => {
+                let addr = r.addr()?;
+                r.done(Self::Seen { addr })
+            }
+            19 => {
+                let addr = r.addr()?;
+                r.done(Self::Peer { addr })
+            }
+            20 => {
+                let addr = r.addr()?;
+                r.done(Self::Incoming { addr })
+            }
+            21 => {
+                let id = r.u64()?;
+                r.done(Self::Dial { id })
             }
             _ => None,
         }
@@ -244,6 +363,10 @@ mod tests {
             ToServer::Send(vec![1, 2, 3]),
             ToServer::Send(Vec::new()),
             ToServer::Ping { client_time: u64::MAX },
+            ToServer::Host { room: [3; 16], claim: [0; 16] },
+            ToServer::Host { room: [3; 16], claim: [9; 16] },
+            ToServer::Tunnel,
+            ToServer::Accept { id: u64::MAX },
         ]
     }
 
@@ -262,7 +385,30 @@ mod tests {
             ToClient::Error(ErrorKind::TooOld),
             ToClient::Error(ErrorKind::TooNew),
             ToClient::Error(ErrorKind::RateLimited),
+            ToClient::Error(ErrorKind::HostTaken),
+            ToClient::Hosting { token: [1; 16], claim: [2; 16] },
+            ToClient::Hosted { token: [3; 16] },
+            ToClient::Seen { addr: SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 51234) },
+            ToClient::Peer { addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1) },
+            ToClient::Incoming { addr: SocketAddrV4::new(Ipv4Addr::BROADCAST, 65535) },
+            ToClient::Dial { id: 7 },
         ]
+    }
+
+    #[test]
+    fn old_messages_keep_their_bytes() {
+        // as 1.3.0 sends them: servers and apps of that version must still understand them
+        let hello = ToServer::Hello { version: 1, room: [7; 16], create: true }.encode();
+        assert_eq!(hello, [&[1u8, 0, 1][..], &[7; 16], &[1]].concat());
+        assert_eq!(ToServer::Send(vec![1, 2]).encode(), [2, 1, 2]);
+        assert_eq!(ToServer::Ping { client_time: 258 }.encode(), [3, 0, 0, 0, 0, 0, 0, 1, 2]);
+        let welcome = ToClient::Welcome { member: 1, server_time: 2, seq: 3, members: vec![4] }.encode();
+        assert_eq!(welcome, [10, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 1, 0, 0, 0, 4]);
+        assert_eq!(ToClient::Joined { seq: 1, member: 2 }.encode(), [11, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2]);
+        assert_eq!(ToClient::Left { seq: 1, member: 2 }.encode(), [12, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2]);
+        assert_eq!(ToClient::Deliver { seq: 1, from: 2, data: vec![9] }.encode(), [13, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 9]);
+        assert_eq!(ToClient::Pong { client_time: 1, server_time: 2 }.encode(), [14, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2]);
+        assert_eq!(ToClient::Error(ErrorKind::RateLimited).encode(), [15, 7]);
     }
 
     #[test]
@@ -273,6 +419,19 @@ mod tests {
         for m in all_to_client() {
             assert_eq!(ToClient::decode(&m.encode()), Some(m));
         }
+    }
+
+    #[test]
+    fn a_probe_is_twenty_bytes_and_only_that() {
+        let p = probe(&[5; 16]);
+        assert_eq!(p.len(), 20);
+        assert_eq!(&p[..4], PROBE_MAGIC);
+        assert_eq!(read_probe(&p), Some([5; 16]));
+        assert_eq!(read_probe(&p[..19]), None);
+        assert_eq!(read_probe(&[&p[..], &[0]].concat()), None);
+        let mut wrong = p;
+        wrong[0] = b'X';
+        assert_eq!(read_probe(&wrong), None);
     }
 
     #[test]

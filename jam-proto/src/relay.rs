@@ -246,7 +246,7 @@ impl Relay {
                 }
                 Some(ToServer::Ping { client_time }) => self.say(room, member, &ToClient::Pong { client_time, server_time: self.now_us() }),
                 // a second hello or garbage: not a client of ours
-                Some(ToServer::Hello { .. }) | None => return,
+                Some(ToServer::Hello { .. } | ToServer::Host { .. } | ToServer::Tunnel | ToServer::Accept { .. }) | None => return,
             }
         }
     }
