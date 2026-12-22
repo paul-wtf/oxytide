@@ -14,7 +14,8 @@ use crate::config::RepeatMode;
 use crate::jam::clock::{ClockView, RoomClock};
 use crate::jam::code::Code;
 use crate::jam::follow::{Action, EngineState, Follower, START_MARGIN};
-use crate::jam::room::{After, EntryId, Op, Play, Room, MAX_QUEUE};
+use crate::jam::direct::Path;
+use crate::jam::room::{After, EntryId, Op, Play, Room, Settings, MAX_QUEUE};
 use crate::jam::seal::SenderId;
 use crate::jam::{Jam, JamCmd, JamEv, Start, Where};
 use crate::model::Track;
@@ -28,7 +29,7 @@ const LATENCY_STEP_MS: u32 = 10;
 /// The name the others see when none is set (never the account's).
 const NO_NAME: &str = "Guest";
 /// The jam server is older than direct jams: the jam goes through it as before.
-const DIRECT_UNSUPPORTED: &str = "This jam server cannot do direct jams yet, so the jam goes through it";
+const DIRECT_UNSUPPORTED: &str = "This server can't connect you directly yet, so it carries the jam";
 
 /// The own queue while a jam is on.
 #[derive(Clone, Default)]
@@ -44,7 +45,7 @@ pub(super) struct SavedQueue {
 
 /// What someone asked for before the name was asked (see `Dialog::JamName`).
 pub(super) enum JamIntent {
-    Start,
+    Start { server: String, settings: Settings },
     Join { code: Code, server: String },
 }
 
@@ -65,6 +66,8 @@ pub(super) struct JamState {
     pub code: Code,
     /// The relay's address as given; `None` on the local network.
     pub server: Option<String>,
+    /// How this app reaches the jam: `None` through the server (or its own relay).
+    pub path: Option<Path>,
     pub room: Arc<Room>,
     pub clock: ClockView,
     pub follower: Follower,
@@ -209,16 +212,13 @@ impl App {
             return;
         }
         match intent {
-            JamIntent::Start => {
-                let place = place_of(&self.cfg.jam_server);
-                self.jam_start(place, None);
-            }
-            JamIntent::Join { code, server } => self.jam_start(place_of(&server), Some(code)),
+            JamIntent::Start { server, settings } => self.jam_start(place_of(&server), None, settings),
+            JamIntent::Join { code, server } => self.jam_start(place_of(&server), Some(code), Settings::default()),
         }
     }
 
-    /// Opens a room (`code` `None`) or joins one; the jam is on once it says it is.
-    pub(super) fn jam_start(&mut self, place: Where, code: Option<Code>) {
+    /// Opens a room (`code` `None`, with `settings`) or joins one; the jam is on once it says it is.
+    pub(super) fn jam_start(&mut self, place: Where, code: Option<Code>, settings: Settings) {
         if self.jam.is_some() || self.jam_pending.is_some() {
             return;
         }
@@ -231,7 +231,6 @@ impl App {
             Where::Lan => None,
             Where::Server(s) => Some(s.clone()),
         };
-        let settings = crate::jam::room::Settings::default();
         let jam = Jam::start(Start { place, code: code.clone(), name, output_latency_ms: self.out_latency_ms, offset_ms: self.cfg.jam_offset_ms(), settings });
         self.jam_pending = Some(Pending { jam, opening, code, server });
         self.toast(if opening { "Opening a jam…".into() } else { "Joining the jam…".into() });
@@ -469,7 +468,8 @@ impl App {
     /// after the start (`OXYTIDE_JAM_AT=<s>`, default 4) and writes its code to the file
     /// `OXYTIDE_JAM_CODE_OUT`; with `OXYTIDE_JAM_CODE_IN=<file>` it joins the jam whose code is
     /// in that file instead (once the file is there). `OXYTIDE_JAM_SCRIPT=10:pause;14:play;
-    /// 18:seek=5;22:next;30:prev;35:kick=Bo;40:leave` presses buttons that many seconds after the start.
+    /// 18:seek=5;22:next;30:prev;35:kick=Bo;38:direct=off;40:leave` presses buttons that many seconds
+    /// after the start. `OXYTIDE_JAM_DIRECT` opens a direct jam.
     /// For trying jams with several instances.
     #[cfg(debug_assertions)]
     pub(super) fn jam_hook(&mut self) {
@@ -490,6 +490,11 @@ impl App {
                 log::debug!("jam script at {at} s: {}", act.split('=').next().unwrap_or_default());
                 match act.split_once('=') {
                     Some(("seek", pos)) => self.seek(pos.parse().unwrap_or(0.0)),
+                    Some(("direct", on)) => {
+                        if let Some(state) = &self.jam {
+                            state.jam.send(JamCmd::Settings(Settings { direct: on == "on", ..state.room.settings }));
+                        }
+                    }
                     Some(("kick", name)) => {
                         if let Some(state) = &self.jam {
                             if let Some(m) = state.room.members.iter().find(|m| m.name == name && m.left_seq.is_none()) {
@@ -521,7 +526,9 @@ impl App {
         };
         DONE.store(true, Ordering::Relaxed);
         let place = if place == "lan" { Where::Lan } else { Where::Server(place) };
-        self.jam_start(place, code);
+        // `OXYTIDE_JAM_DIRECT`: the one who opens it hosts it (a direct jam)
+        let settings = Settings { direct: std::env::var_os("OXYTIDE_JAM_DIRECT").is_some(), discord: false };
+        self.jam_start(place, code, settings);
     }
 
     // ------------------------------------------------------------ the session
@@ -585,7 +592,12 @@ impl App {
                 JamEv::Kicked => return self.jam_leave(Some("You were removed from the jam".into())),
                 JamEv::Ended(e) | JamEv::Failed(e) => return self.jam_leave(Some(e)),
                 JamEv::DirectUnsupported => self.toast(DIRECT_UNSUPPORTED.into()),
-                JamEv::Opened { .. } | JamEv::Path(_) => {}
+                JamEv::Path(path) => {
+                    if let Some(s) = &mut self.jam {
+                        s.path = path;
+                    }
+                }
+                JamEv::Opened { .. } => {}
             }
         }
     }
@@ -612,6 +624,7 @@ impl App {
             me,
             code,
             server,
+            path: None,
             room: Arc::new(Room::new()),
             clock: ClockView::default(),
             follower: Follower::new(),

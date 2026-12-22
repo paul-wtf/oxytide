@@ -8,7 +8,8 @@ use super::settings_kit::{divider, note, page_header, row, row_below, section};
 use super::{pointer_on_hover, App, Dialog, TEXT_DIM};
 use crate::config::JAM_OFFSET_MAX_MS;
 use crate::jam::code::Code;
-use crate::jam::room::Member;
+use crate::jam::direct::Path;
+use crate::jam::room::{Member, Settings};
 use crate::jam::seal::SenderId;
 use crate::jam::JamCmd;
 use crate::ui::{self, icons};
@@ -17,6 +18,72 @@ use crate::ui::{self, icons};
 const NAME_MAX: usize = 32;
 const IP_NOTICE: &str = "Everyone in the jam, and the server if you use one, can see your IP address. Each person streams with their own TIDAL account.";
 const FIREWALL_NOTICE: &str = "Windows may ask to allow Oxytide through the firewall.";
+const DIRECT_TITLE: &str = "Connect directly";
+const DIRECT_HELP: &str = "Your friends connect straight to you; the server only introduces you. Falls back to the server if your networks don't allow it.";
+const DISCORD_TITLE: &str = "Join from Discord";
+const DISCORD_HELP: &str = "Friends see a Join button on your Discord status. Discord gets the jam code.";
+const NEEDS_SERVER: &str = "Needs a server";
+const DISCORD_OFF: &str = "Turn on the Discord status first";
+const COMING_SOON: &str = "Coming soon";
+const LIVES_HERE: &str = "The jam lives on your computer while this is on.";
+
+/// Why connecting directly cannot be switched on, if it cannot.
+fn direct_blocked(server: &str) -> Option<&'static str> {
+    server.trim().is_empty().then_some(NEEDS_SERVER)
+}
+
+/// Why joining from Discord cannot be switched on: on the local network, everyone's Discord
+/// friends would see a button that only works at home.
+#[allow(clippy::unnecessary_wraps, reason = "until joining from Discord is there (plan Task 9), it is always blocked")]
+fn discord_blocked(server: &str, status_on: bool) -> Option<&'static str> {
+    if server.trim().is_empty() {
+        Some(NEEDS_SERVER)
+    } else if !status_on {
+        Some(DISCORD_OFF)
+    } else {
+        Some(COMING_SOON)
+    }
+}
+
+/// The settings a jam starts with, from the start dialog's switches (what cannot be on is off).
+fn start_settings(server: &str, direct: bool, discord: bool, status_on: bool) -> Settings {
+    Settings { direct: direct && direct_blocked(server).is_none(), discord: discord && discord_blocked(server, status_on).is_none() }
+}
+
+/// A switch with a BETA badge, its help, and why it is grey if it is. True when it changed.
+fn beta_switch(ui: &mut Ui, on: &mut bool, title: &str, help: &str, blocked: Option<&str>) -> bool {
+    let mut shown = *on && blocked.is_none();
+    let mut changed = false;
+    ui.horizontal_top(|ui| {
+        ui.add_enabled_ui(blocked.is_none(), |ui| changed = ui::switch(ui, &mut shown).changed());
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(14.5).color(ui::TEXT));
+                ui::beta(ui);
+            });
+            ui.add(egui::Label::new(RichText::new(help).size(12.0).color(TEXT_DIM)).wrap());
+            if let Some(why) = blocked {
+                ui.label(RichText::new(format!("{}  {why}", icons::INFO)).size(12.0).color(TEXT_DIM));
+            }
+        });
+    });
+    if changed {
+        *on = shown;
+    }
+    changed
+}
+
+/// How this app reaches the jam, as the panel says it.
+fn path_line(lan: bool, path: Option<Path>) -> (&'static str, &'static str) {
+    match (lan, path) {
+        (true, _) | (_, Some(Path::Lan)) => (icons::WIFI_HIGH, "Local network"),
+        (_, Some(Path::Direct)) => (icons::LIGHTNING, "Direct"),
+        (_, Some(Path::Tunnel)) => (icons::ARROWS_LEFT_RIGHT, "Through the server"),
+        (false, None) => (icons::GLOBE, "Via server"),
+    }
+}
 
 /// What a jam dialog decided.
 pub(super) enum JamDone {
@@ -94,6 +161,49 @@ impl App {
                     _ => (Some(Dialog::JamJoin { code, server, error }), None),
                 }
             }
+            Dialog::JamStart { mut name, mut server, mut direct, mut discord } => {
+                ui.heading("Start a jam");
+                ui.add_space(8.0);
+                let asks_name = self.cfg.jam_name.trim().is_empty();
+                let mut enter = false;
+                if asks_name {
+                    caption(ui, "Your name");
+                    let field = ui::glass_input(ui, egui::Id::new("jam_start_name"), &mut name, "What the others see", f32::INFINITY, 1, 15.0);
+                    clip_chars(&mut name, NAME_MAX);
+                    enter |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.add_space(6.0);
+                }
+                caption(ui, "Server");
+                let field = ui::glass_input(ui, egui::Id::new("jam_start_server"), &mut server, "empty = local network", f32::INFINITY, 1, 14.5);
+                enter |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(10.0);
+                if beta_switch(ui, &mut direct, DIRECT_TITLE, DIRECT_HELP, direct_blocked(&server)) {
+                    self.cfg.jam_direct = direct;
+                    self.touch();
+                }
+                ui.add_space(6.0);
+                if beta_switch(ui, &mut discord, DISCORD_TITLE, DISCORD_HELP, discord_blocked(&server, self.cfg.discord)) {
+                    self.cfg.jam_discord = discord;
+                    self.touch();
+                }
+                ui.add_space(10.0);
+                notices(ui, server.trim().is_empty());
+                ui.add_space(10.0);
+                let ok = !asks_name || !name.trim().is_empty();
+                let (start, cancel) = buttons(ui, RichText::new("Start"), ok);
+                if (start || enter) && ok {
+                    if asks_name {
+                        self.cfg.jam_name = name.trim().to_string();
+                        self.touch();
+                    }
+                    let settings = start_settings(&server, direct, discord, self.cfg.discord);
+                    (None, Some(JamDone::Go(JamIntent::Start { server, settings })))
+                } else if cancel {
+                    (None, None)
+                } else {
+                    (Some(Dialog::JamStart { name, server, direct, discord }), None)
+                }
+            }
             Dialog::JamName { mut name, then } => {
                 ui.heading("Choose a name");
                 ui.add_space(8.0);
@@ -103,8 +213,7 @@ impl App {
                 ui.label(RichText::new("You can change it later in Settings, Jam.").size(12.0).color(TEXT_DIM));
                 ui.add_space(10.0);
                 let lan = match &then {
-                    JamIntent::Start => self.cfg.jam_server.trim().is_empty(),
-                    JamIntent::Join { server, .. } => server.trim().is_empty(),
+                    JamIntent::Start { server, .. } | JamIntent::Join { server, .. } => server.trim().is_empty(),
                 };
                 notices(ui, lan);
                 ui.add_space(10.0);
@@ -154,8 +263,9 @@ impl App {
     pub(super) fn jam_panel(&mut self, ui: &mut Ui) {
         let Some(state) = &self.jam else { return };
         let room = state.room.clone();
-        let (me, code, server, reconnecting) = (state.me, state.code.clone(), state.server.clone(), state.reconnecting);
+        let (me, code, server, reconnecting, path) = (state.me, state.code.clone(), state.server.clone(), state.reconnecting, state.path);
         let creator = room.creator == Some(me);
+        let mut settings = room.settings;
         let mut copy = false;
         let mut kick = None;
         let mut leave = false;
@@ -239,12 +349,40 @@ impl App {
                     }
                 }
             }
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                caption(ui, "Settings");
+            });
+            egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 0 }).show(ui, |ui| {
+                let server_text = server.as_deref().unwrap_or_default();
+                // only the creator changes them (why one is grey is the creator's matter); everyone
+                // sees them as they are
+                let (direct_why, discord_why) = if creator { (direct_blocked(server_text), discord_blocked(server_text, self.cfg.discord)) } else { (None, None) };
+                ui.add_enabled_ui(creator, |ui| {
+                    beta_switch(ui, &mut settings.direct, DIRECT_TITLE, DIRECT_HELP, direct_why);
+                    ui.add_space(4.0);
+                    beta_switch(ui, &mut settings.discord, DISCORD_TITLE, DISCORD_HELP, discord_why);
+                });
+                ui.add_space(4.0);
+                if creator && room.settings.direct {
+                    ui.add(egui::Label::new(RichText::new(LIVES_HERE).size(12.0).color(TEXT_DIM)).wrap());
+                } else {
+                    let (icon, text) = path_line(server.is_none(), path);
+                    ui.label(RichText::new(format!("{icon}  {text}")).size(12.5).color(TEXT_DIM));
+                }
+            });
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 leave = ui.add(egui::Button::new(RichText::new(format!("{}  Leave jam", icons::SIGN_OUT)).color(ui::DANGER))).clicked();
             });
         });
+        if creator && settings != room.settings {
+            if let Some(state) = &self.jam {
+                state.jam.send(JamCmd::Settings(settings));
+            }
+        }
         if copy {
             ui.ctx().copy_text(invitation(&code, server.as_deref()));
             self.toast("Jam code copied".into());
@@ -317,5 +455,22 @@ mod tests {
         let members = vec![member(1, "Ann", 1, false), member(2, "Bo", 2, true), member(3, "Cy", 3, false), member(4, "Di", 0, false)];
         let names: Vec<&str> = people(&members, Some([3; 8])).iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["Cy", "Di", "Ann"]);
+    }
+
+    #[test]
+    fn direct_needs_a_server() {
+        assert_eq!(direct_blocked(""), Some("Needs a server"));
+        assert_eq!(direct_blocked("   "), Some("Needs a server"));
+        assert_eq!(direct_blocked("jam.example.org"), None);
+    }
+
+    #[test]
+    fn starting_takes_the_dialogs_settings() {
+        use crate::jam::room::Settings;
+        assert_eq!(start_settings("jam.example.org", true, false, true), Settings { direct: true, discord: false });
+        // without a server there is nothing to connect directly through
+        assert_eq!(start_settings("", true, false, true), Settings::default());
+        // (joining from Discord comes in a later step)
+        assert_eq!(start_settings("jam.example.org", false, true, true), Settings::default());
     }
 }

@@ -1067,6 +1067,17 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
     clicked
 }
 
+/// The small accent badge for what is still being tried out.
+pub fn beta(ui: &mut Ui) -> Response {
+    let font = FontId::proportional(9.5);
+    let text = ui.painter().layout_no_wrap("BETA".to_string(), font, BG);
+    let (rect, resp) = ui.allocate_exact_size(text.size() + egui::vec2(10.0, 4.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, corners(rect.height()), accent());
+    p.galley(rect.center() - text.size() / 2.0, text, BG);
+    resp
+}
+
 /// A compact toggle pill with a text label.
 pub fn pill(ui: &mut Ui, label: &str, active: bool, width: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::click());

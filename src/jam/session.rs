@@ -79,7 +79,6 @@ pub struct Start {
 pub enum JamCmd {
     Op(Op),
     /// The creator changes how the jam is reached.
-    #[allow(dead_code, reason = "the window sends it from the next step on (plan Task 7)")]
     Settings(Settings),
     /// The own output's latency and the local offset changed (ms).
     Latency { output_ms: u32, offset_ms: i32 },
@@ -100,7 +99,7 @@ pub enum JamEv {
     /// Someone was removed: this is the room's code now.
     NewCode(Code),
     /// How this app reaches the jam now: `None` through the server (or as the one it lives with).
-    Path(#[allow(dead_code, reason = "the window shows it from the next step on (plan Task 7)")] Option<Path>),
+    Path(Option<Path>),
     /// The jam server cannot do direct jams: the jam goes through it.
     DirectUnsupported,
     Kicked,

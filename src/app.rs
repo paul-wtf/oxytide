@@ -173,6 +173,9 @@ enum Dialog {
     Create { text: String },
     /// Join a jam: the code as typed, the server (empty: the local network), why it failed last.
     JamJoin { code: String, server: String, error: Option<String> },
+    /// Start a jam: the name (asked only while there is none), the server (empty: the local
+    /// network), and the switches.
+    JamStart { name: String, server: String, direct: bool, discord: bool },
     /// A name to go by in jams, asked before the first one; then what was asked for.
     JamName { name: String, then: jam::JamIntent },
     /// The creator removes someone (asked first).
@@ -2947,7 +2950,7 @@ impl App {
             self.jam_tab = true;
         } else if start_jam {
             self.profile_menu_open = false;
-            self.jam_begin(jam::JamIntent::Start);
+            self.dialog = Some(Dialog::JamStart { name: String::new(), server: self.cfg.jam_server.clone(), direct: self.cfg.jam_direct, discord: self.cfg.jam_discord });
         } else if join_jam {
             self.profile_menu_open = false;
             self.dialog = Some(Dialog::JamJoin { code: String::new(), server: self.cfg.jam_server.clone(), error: None });
@@ -3962,7 +3965,7 @@ impl App {
                             keep = Some(Dialog::Delete { uuid, title });
                         }
                     }
-                    d @ (Dialog::JamJoin { .. } | Dialog::JamName { .. } | Dialog::JamKick { .. }) => {
+                    d @ (Dialog::JamStart { .. } | Dialog::JamJoin { .. } | Dialog::JamName { .. } | Dialog::JamKick { .. }) => {
                         (keep, jam_done) = self.jam_dialog(ui, d);
                     }
                 }
@@ -4031,7 +4034,7 @@ impl App {
                 self.net.send(Cmd::CreatePlaylist { title: text.trim().to_string() });
             }
             // (the jam's dialogs decide through `jam_done`)
-            Some(Dialog::JamJoin { .. } | Dialog::JamName { .. } | Dialog::JamKick { .. }) | None => {}
+            Some(Dialog::JamStart { .. } | Dialog::JamJoin { .. } | Dialog::JamName { .. } | Dialog::JamKick { .. }) | None => {}
         }
     }
 
@@ -7102,7 +7105,8 @@ mod debug_shot {
                 self.jam_tab = std::env::var_os("OXYTIDE_SHOT_JAMTAB").is_some();
                 match std::env::var("OXYTIDE_SHOT_DIALOG").as_deref() {
                     Ok("jamjoin") => self.dialog = Some(super::Dialog::JamJoin { code: "7K3M-Q9XA-B2CD-".into(), server: self.cfg.jam_server.clone(), error: None }),
-                    Ok("jamname") => self.dialog = Some(super::Dialog::JamName { name: String::new(), then: super::jam::JamIntent::Start }),
+                    Ok("jamname") => self.dialog = Some(super::Dialog::JamName { name: String::new(), then: super::jam::JamIntent::Start { server: self.cfg.jam_server.clone(), settings: crate::jam::room::Settings::default() } }),
+                    Ok("jamstart") => self.dialog = Some(super::Dialog::JamStart { name: String::new(), server: self.cfg.jam_server.clone(), direct: true, discord: false }),
                     _ => {}
                 }
                 if let Some(open) = self.shot.sidebar {
