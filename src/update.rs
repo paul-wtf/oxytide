@@ -3,7 +3,8 @@
 //! The newest release is compared with the running version; installing
 //! downloads the matching file, verifies its SHA-256 (when GitHub gives one)
 //! and replaces the running program. Windows can't overwrite a running exe,
-//! but it can rename it, so the old file is moved aside first.
+//! but it can rename it, so the old file is moved aside first. On macOS the
+//! whole app bundle is replaced, from a zip of it.
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -176,13 +177,35 @@ fn asset_name() -> Option<&'static str> {
         Some("oxytide-windows-x86_64.exe")
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Some(if std::env::var_os("APPIMAGE").is_some() { "oxytide-x86_64.AppImage" } else { "oxytide-linux-x86_64" })
+    } else if cfg!(target_os = "macos") && app_bundle().is_some() {
+        Some("oxytide-macos-universal.zip")
     } else {
         None
     }
 }
 
-/// The file that gets replaced: the `AppImage` itself, or the program.
+/// The `Oxytide.app` this program runs from (macOS).
+fn app_bundle() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    bundle_of(&crate::desktop::current_exe()?)
+}
+
+/// `…/Oxytide.app` for `…/Oxytide.app/Contents/MacOS/oxytide`.
+fn bundle_of(exe: &std::path::Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    let inside = macos.file_name()? == "MacOS" && contents.file_name()? == "Contents";
+    (inside && bundle.extension().is_some_and(|e| e == "app")).then(|| bundle.to_path_buf())
+}
+
+/// What gets replaced: the app bundle, the `AppImage` itself, or the program.
 fn target_path() -> Result<PathBuf> {
+    if let Some(bundle) = app_bundle() {
+        return Ok(bundle);
+    }
     match std::env::var_os("APPIMAGE") {
         Some(p) if cfg!(target_os = "linux") => Ok(PathBuf::from(p)),
         _ => crate::desktop::current_exe().context("Could not locate the running program"),
@@ -261,6 +284,7 @@ fn download(asset: &Asset, progress: impl Fn(f32)) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn replace_running(bytes: &[u8]) -> Result<()> {
     // a program, not an error page
     let magic_ok = bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ");
@@ -298,7 +322,46 @@ fn replace_running(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+/// Unpack the zip of `Oxytide.app` next to the running bundle and swap the two. The running
+/// program keeps its files while its bundle is moved and deleted.
+#[cfg(target_os = "macos")]
+fn replace_running(bytes: &[u8]) -> Result<()> {
+    if bytes.len() < 1_000_000 || !bytes.starts_with(b"PK\x03\x04") {
+        bail!("The downloaded file is not a zip of the app");
+    }
+    let target = target_path()?;
+    let dir = target.parent().ok_or_else(|| anyhow!("no folder"))?;
+    let zip = dir.join(".oxytide-update.zip");
+    let staging = dir.join(".oxytide-update");
+    let _ = std::fs::remove_file(&zip);
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&zip)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .with_context(|| format!("Could not write to {}", dir.display()))?;
+    let unpacked = std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&staging).status();
+    let _ = std::fs::remove_file(&zip);
+    let fresh = staging.join("Oxytide.app");
+    if !unpacked.is_ok_and(|s| s.success()) || !fresh.join("Contents/MacOS/oxytide").is_file() {
+        let _ = std::fs::remove_dir_all(&staging);
+        bail!("The download does not hold Oxytide.app");
+    }
+    let old = old_path(&target);
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::rename(&target, &old).context("Could not move the old app aside")?;
+    if let Err(e) = std::fs::rename(&fresh, &target) {
+        let _ = std::fs::rename(&old, &target);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(anyhow!(e).context("Could not put the new app in place"));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    let _ = std::fs::remove_dir_all(&staging);
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn old_path(target: &std::path::Path) -> PathBuf {
     let mut name = target.file_name().unwrap_or_default().to_os_string();
     name.push(".old");
@@ -309,6 +372,10 @@ fn old_path(target: &std::path::Path) -> PathBuf {
 /// process). The old program is still running for a moment and Windows will not delete a running
 /// file, so this keeps trying in the background for a while.
 pub fn clean_up() {
+    #[cfg(target_os = "macos")]
+    if let Some(old) = app_bundle().map(|b| old_path(&b)).filter(|o| o.exists()) {
+        let _ = std::fs::remove_dir_all(old);
+    }
     #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
         let old = old_path(&exe);
@@ -329,7 +396,15 @@ pub fn clean_up() {
 /// Start the (updated) program; it waits a moment so this process can quit first.
 pub fn start_new_instance() {
     if let Ok(path) = target_path() {
-        let _ = std::process::Command::new(path)
+        // an app bundle is started through Launch Services; `-n` even though this one still runs
+        let mut command = if app_bundle().is_some() {
+            let mut open = std::process::Command::new("/usr/bin/open");
+            open.arg("-n").arg(path).arg("--args");
+            open
+        } else {
+            std::process::Command::new(path)
+        };
+        let _ = command
             .args(["--delay-start", "1500"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -368,6 +443,17 @@ mod tests {
         }
         let old = serde_json::json!({ "tag_name": "v0.0.1", "assets": [] });
         assert!(parse_release(&old).unwrap().is_none());
+    }
+
+    #[test]
+    fn finds_the_app_bundle() {
+        let bundle = |p: &str| bundle_of(std::path::Path::new(p));
+        assert_eq!(bundle("/Applications/Oxytide.app/Contents/MacOS/oxytide"), Some(PathBuf::from("/Applications/Oxytide.app")));
+        assert_eq!(bundle("/Users/a/My Apps/Oxytide 2.app/Contents/MacOS/oxytide"), Some(PathBuf::from("/Users/a/My Apps/Oxytide 2.app")));
+        assert_eq!(bundle("/Users/a/oxytide/target/release/oxytide"), None);
+        assert_eq!(bundle("/Applications/Oxytide/Contents/MacOS/oxytide"), None);
+        assert_eq!(bundle("/x.app/Contents/Resources/oxytide"), None);
+        assert_eq!(bundle("oxytide"), None);
     }
 
     #[test]

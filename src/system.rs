@@ -2,9 +2,11 @@
 //!
 //! - Media keys and the "now playing" widgets of the desktop go through
 //!   `mpris` on Linux (KDE, GNOME, Noctalia, Waybar's `mpris` module,
-//!   `playerctl`, …) and the System Media Transport Controls on Windows.
+//!   `playerctl`, …), the System Media Transport Controls on Windows and the
+//!   Now Playing center on macOS.
 //! - The tray icon is a `StatusNotifierItem` on Linux (KDE, Waybar, GNOME with
-//!   the `AppIndicator` extension, …) and a notification-area icon on Windows.
+//!   the `AppIndicator` extension, …), a notification-area icon on Windows and
+//!   a status item in the menu bar on macOS.
 //!
 //! Everything reports back as [`SysEvent`]s, which the app polls once per
 //! frame; the senders wake the UI so it also reacts while hidden.
@@ -31,7 +33,7 @@ pub enum SysEvent {
     ToggleWindow,
     Quit,
     /// There is no tray to show the icon in.
-    #[cfg_attr(windows, allow(dead_code, reason = "Windows always has its notification area"))]
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code, reason = "Windows and macOS always have a tray"))]
     NoTray,
 }
 
@@ -65,6 +67,9 @@ pub struct System {
     /// The media controls are switched on (they may still wait for a window).
     want_media: bool,
     tray: Option<tray::Tray>,
+    /// The tray icon is switched on (on macOS it waits for the first window).
+    want_tray: bool,
+    window_seen: bool,
     /// Last state pushed to the desktop, to resend it after (re)enabling.
     now: Option<NowPlaying>,
     playback: Option<(bool, f64)>,
@@ -81,6 +86,8 @@ impl System {
             media: None,
             want_media: false,
             tray: None,
+            want_tray: false,
+            window_seen: false,
             now: None,
             playback: None,
             playback_at: Instant::now(),
@@ -90,6 +97,11 @@ impl System {
     /// The window the desktop's media controls belong to (Windows needs one). Only the first
     /// counts: on Windows the window lives as long as the app.
     pub fn set_window(&mut self, cc: &eframe::CreationContext<'_>) {
+        let first = !self.window_seen;
+        self.window_seen = true;
+        if first && self.want_tray && self.tray.is_none() {
+            self.set_tray(true);
+        }
         if self.hwnd.is_some() {
             return;
         }
@@ -144,9 +156,12 @@ impl System {
 
     /// Show or remove the tray icon.
     pub fn set_tray(&mut self, on: bool) {
+        self.want_tray = on;
+        // the status item needs the running application, which the first window starts
+        let wait = cfg!(target_os = "macos") && !self.window_seen;
         if !on {
             self.tray = None;
-        } else if self.tray.is_none() {
+        } else if self.tray.is_none() && !wait {
             self.tray = tray::Tray::start(self.notifier.clone());
         }
     }
@@ -182,7 +197,7 @@ impl System {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn non_empty(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)
 }
@@ -232,7 +247,7 @@ mod media {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod media {
     use std::time::Duration;
 
@@ -299,7 +314,7 @@ mod media {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod media {
     use super::{NowPlaying, SysEvent};
 
@@ -461,12 +476,12 @@ mod tray {
     }
 }
 
-// ----------------------------------------------------------------- Windows
+// ------------------------------------------------------- Windows and macOS
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod tray {
-    //! Notification-area icon. Created on the UI thread, whose message loop
-    //! also delivers its events.
+    //! Notification-area icon (Windows) or menu bar status item (macOS). Created on the UI
+    //! thread, whose message loop also delivers its events.
 
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -502,19 +517,21 @@ mod tray {
                     menu_notifier.send(action.clone());
                 }
             }));
-            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                    notifier.send(SysEvent::ToggleWindow);
-                }
-            }));
+            // a status item in the macOS menu bar opens its menu on a click, like every other
+            let menu_on_click = cfg!(target_os = "macos");
+            if !menu_on_click {
+                TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                        notifier.send(SysEvent::ToggleWindow);
+                    }
+                }));
+            }
 
-            let (rgba, w, h) = icon_rgba(32)?;
+            let (rgba, w, h) = if menu_on_click { template_rgba()? } else { icon_rgba(32)? };
             let icon = tray_icon::Icon::from_rgba(rgba, w, h).ok()?;
-            let tray = TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_menu_on_left_click(false)
-                .with_tooltip("Oxytide")
-                .with_icon(icon)
+            let builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_menu_on_left_click(menu_on_click).with_tooltip("Oxytide");
+            let builder = if menu_on_click { builder.with_icon_templated(icon) } else { builder.with_icon(icon) };
+            let tray = builder
                 .build()
                 .map_err(|e| log::warn!("tray icon unavailable: {e}"))
                 .ok()?;
@@ -525,9 +542,21 @@ mod tray {
             self.toggle.set_text(if playing { "Pause" } else { "Play" });
         }
     }
+
+    /// The menu bar shows a template image: only its alpha counts, and macOS colours it to suit
+    /// the bar. The light mark of the icon becomes the shape; its dark plate disappears.
+    fn template_rgba() -> Option<(Vec<u8>, u32, u32)> {
+        let (mut rgba, w, h) = icon_rgba(36)?;
+        for px in rgba.as_chunks_mut::<4>().0 {
+            let light = px[..3].iter().map(|&c| u32::from(c)).min().unwrap_or(0);
+            let alpha = light * u32::from(px[3]) / 255;
+            *px = [0, 0, 0, alpha as u8];
+        }
+        Some((rgba, w, h))
+    }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod tray {
     use super::Notifier;
 

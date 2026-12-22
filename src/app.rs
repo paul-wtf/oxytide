@@ -2442,6 +2442,8 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 self.activate_window();
+                #[cfg(target_os = "macos")]
+                crate::macos::show();
             }
             None => self.window_wanted = true,
         }
@@ -2455,6 +2457,10 @@ impl App {
         self.hidden_at = Instant::now();
         let Some(ctx) = &self.egui_ctx else { return };
         if KEEP_HIDDEN_WINDOW {
+            // a hidden app comes back with its window through the Dock, Spotlight and the Finder
+            #[cfg(target_os = "macos")]
+            crate::macos::hide();
+            #[cfg(not(target_os = "macos"))]
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         } else {
             self.closing_to_tray = true;
@@ -5241,6 +5247,12 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.detach();
+        // Quit from the app menu, Cmd+Q and logging out end the process on macOS right after
+        // this; `finish` in `main` is never reached.
+        #[cfg(target_os = "macos")]
+        if self.quitting {
+            self.finish();
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -5562,8 +5574,10 @@ impl Textures {
 
 /// The shortest time between two frames on Wayland.
 const FRAME_GAP: Duration = Duration::from_micros(6_900);
-/// Windows can hide a window and show it again as it was; elsewhere going to the tray closes it.
-const KEEP_HIDDEN_WINDOW: bool = cfg!(windows);
+/// Windows can hide a window and show it again as it was, macOS hides the whole app; elsewhere
+/// going to the tray closes it. On both the tray icon needs the event loop, which a closed window
+/// would end.
+const KEEP_HIDDEN_WINDOW: bool = cfg!(any(windows, target_os = "macos"));
 /// The settings button calls for the Rewind this long after the start, for this long.
 const REWIND_CALL_AFTER: f32 = 1.5;
 const REWIND_CALL_FOR: f32 = 3.0;

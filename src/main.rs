@@ -49,6 +49,8 @@ mod login;
 mod lyrics;
 mod manifest;
 mod lru;
+#[cfg(target_os = "macos")]
+mod macos;
 mod model;
 mod nav;
 #[cfg(target_os = "linux")]
@@ -129,6 +131,8 @@ fn main() -> eframe::Result<()> {
 
     #[cfg(unix)]
     watch_signals();
+    #[cfg(target_os = "macos")]
+    macos::listen_for_links();
     let mut app = match app::App::new(link_arg) {
         Ok(app) => app,
         Err(e) => {

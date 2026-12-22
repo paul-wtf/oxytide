@@ -6,6 +6,7 @@ pub const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// The file that starts this program: the `AppImage` itself (its mount point
 /// disappears when it quits), or the executable.
+#[cfg(any(target_os = "linux", windows))]
 fn launcher_path() -> Option<std::path::PathBuf> {
     match std::env::var_os("APPIMAGE") {
         Some(p) if cfg!(target_os = "linux") => Some(p.into()),
@@ -147,7 +148,10 @@ fn install_icon() {
     let _ = std::fs::write(path, ICON_PNG);
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+pub use crate::macos::set_link_handler;
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 pub fn set_link_handler(_enabled: bool) {}
 
 /// Windows: the icon in the taskbar, the program's name on disk and its Start menu entry.
