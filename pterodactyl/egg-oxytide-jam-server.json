@@ -1,0 +1,82 @@
+{
+    "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-22T00:00:00+00:00",
+    "name": "Oxytide Jam Server",
+    "author": "jam@oxytide.invalid",
+    "description": "Relay for Oxytide jams: friends listen to the same queue at the same time, each with their own TIDAL account. Everything in a room is end-to-end encrypted; the server only passes it on. Enter host:port of this server in Oxytide under Settings > Jam > Server.",
+    "features": null,
+    "docker_images": {
+        "Debian": "ghcr.io/parkervcp/yolks:debian"
+    },
+    "file_denylist": [],
+    "startup": "./oxytide-jam-server --listen 0.0.0.0:{{SERVER_PORT}} --max-rooms {{MAX_ROOMS}} --max-members {{MAX_MEMBERS}} --max-per-ip {{MAX_PER_IP}}",
+    "config": {
+        "files": "{}",
+        "startup": "{\"done\": \"listening on\"}",
+        "logs": "{}",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# Oxytide jam server: fetches the static binary for this machine from a GitHub release and checks\n# it against the release's SHA256SUMS.\nset -euo pipefail\n\nREPO=\"wildesPepega/oxytide\"\nBASE_URL=\"${OXYTIDE_RELEASES:-https://github.com/${REPO}/releases}\"\n\nif ! command -v curl >/dev/null || ! command -v sha256sum >/dev/null; then\n  apt-get update && apt-get install -y --no-install-recommends curl ca-certificates coreutils\nfi\n\ncase \"$(uname -m)\" in\n  x86_64 | amd64) ARCH=\"x86_64\" ;;\n  aarch64 | arm64) ARCH=\"aarch64\" ;;\n  armv7l | armv7*) ARCH=\"armv7\" ;;\n  riscv64) ARCH=\"riscv64\" ;;\n  *)\n    echo \"No Oxytide jam server for this architecture: $(uname -m)\"\n    exit 1\n    ;;\nesac\nFILE=\"oxytide-jam-server-linux-${ARCH}\"\n\nVERSION=\"${VERSION:-latest}\"\nif [[ \"${VERSION}\" == \"latest\" ]]; then\n  URL=\"${BASE_URL}/latest/download\"\nelif [[ \"${VERSION}\" =~ ^v[0-9][0-9A-Za-z.-]*$ ]]; then\n  URL=\"${BASE_URL}/download/${VERSION}\"\nelse\n  echo \"VERSION must be \\\"latest\\\" or a release tag like v1.3.0, not: ${VERSION}\"\n  exit 1\nfi\n\nmkdir -p /mnt/server\ncd /mnt/server\nwork=\"$(mktemp -d)\"\ntrap 'rm -rf \"${work}\"' EXIT\n\necho \"Downloading ${FILE} (${VERSION})\"\ncurl -fsSL --retry 3 -o \"${work}/${FILE}\" \"${URL}/${FILE}\"\ncurl -fsSL --retry 3 -o \"${work}/SHA256SUMS\" \"${URL}/SHA256SUMS\"\n\n# only the line for this file, and it must be there\nif ! grep -E \"^[0-9a-f]{64}  \\*?${FILE}\\$\" \"${work}/SHA256SUMS\" >\"${work}/sum\"; then\n  echo \"SHA256SUMS of this release has no entry for ${FILE}\"\n  exit 1\nfi\n(cd \"${work}\" && sha256sum -c sum)\n\ninstall -m 755 \"${work}/${FILE}\" ./oxytide-jam-server\necho \"Installed: $(./oxytide-jam-server --version)\"\n",
+            "container": "ghcr.io/parkervcp/installers:debian",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Version",
+            "description": "\"latest\" or a release tag such as v1.3.0. Reinstall the server to apply a change.",
+            "env_variable": "VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:40|regex:/^[A-Za-z0-9.-]+$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Max rooms",
+            "description": "How many jams can run at once.",
+            "env_variable": "MAX_ROOMS",
+            "default_value": "256",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1,10000",
+            "field_type": "text"
+        },
+        {
+            "name": "Max people per jam",
+            "description": "How many people can be in one jam.",
+            "env_variable": "MAX_MEMBERS",
+            "default_value": "16",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:2,32",
+            "field_type": "text"
+        },
+        {
+            "name": "Max connections per address",
+            "description": "How many connections one IP address may hold (several people behind one router count once each).",
+            "env_variable": "MAX_PER_IP",
+            "default_value": "8",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1,64",
+            "field_type": "text"
+        },
+        {
+            "name": "Log level",
+            "description": "info logs how many rooms and connections there are; debug also logs connections with their IP addresses.",
+            "env_variable": "RUST_LOG",
+            "default_value": "info",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:error,warn,info,debug",
+            "field_type": "text"
+        }
+    ]
+}

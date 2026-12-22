@@ -76,6 +76,14 @@ sudo install -m 755 oxytide-jam-server-linux-x86_64 /usr/local/bin/oxytide-jam-s
 sudo systemctl enable --now oxytide-jam-server
 ```
 
+## On Pterodactyl
+
+Import [`pterodactyl/egg-oxytide-jam-server.json`](../pterodactyl/egg-oxytide-jam-server.json) in the
+panel (*Admin → Nests → Import Egg*) and create a server from it with one port. The installer
+fetches the binary for the node's architecture from the release named in *Version* (`latest` by
+default) and checks it against that release's `SHA256SUMS`; reinstall to update. Everyone enters
+the node's address and the server's port (`host:port`) in *Settings → Jam → Server*.
+
 ## What the server sees
 
 Everything said in a room is encrypted with a key that comes from the room code, and the code never
