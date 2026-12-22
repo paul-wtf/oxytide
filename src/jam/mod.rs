@@ -7,6 +7,7 @@ pub mod clock;
 pub mod room;
 pub mod follow;
 pub mod lan;
+pub mod direct;
 pub mod session;
 
 pub use session::{Jam, JamCmd, JamEv, Start, Where};
