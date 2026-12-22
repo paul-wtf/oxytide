@@ -75,7 +75,7 @@
             "default_value": "info",
             "user_viewable": true,
             "user_editable": true,
-            "rules": "required|string|in:error,warn,info,debug",
+            "rules": "required|string|in:info,debug",
             "field_type": "text"
         }
     ]
