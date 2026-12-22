@@ -55,6 +55,17 @@ pub enum Op {
     /// From the creator only, like `Rekey` (whose content is the new code, sealed per member).
     Kicked { sender: SenderId },
     Rekey { sealed: Vec<(SenderId, Vec<u8>)> },
+    /// From the creator only: how the jam is reached.
+    Settings(Settings),
+}
+
+/// How a jam is reached, as its creator set it (both beta).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// The jam lives on the creator's computer; the server only introduces everyone.
+    pub direct: bool,
+    /// Friends can join from a member's Discord status.
+    pub discord: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -107,6 +118,9 @@ pub struct Room {
     pub repeat: RepeatMode,
     pub play: Play,
     pub last_seq: u64,
+    /// (A room from an app before 1.4 has none: the defaults.)
+    #[serde(default)]
+    pub settings: Settings,
 }
 
 impl Default for Room {
@@ -129,7 +143,7 @@ fn us(secs: f64) -> u64 {
 
 impl Room {
     pub fn new() -> Self {
-        Self { epoch: 0, members: Vec::new(), creator: None, queue: Vec::new(), unshuffled: None, repeat: RepeatMode::Off, play: Play::Idle, last_seq: 0 }
+        Self { epoch: 0, members: Vec::new(), creator: None, queue: Vec::new(), unshuffled: None, repeat: RepeatMode::Off, play: Play::Idle, last_seq: 0, settings: Settings::default() }
     }
 
     pub fn member(&self, sender: SenderId) -> Option<&Member> {
@@ -305,8 +319,9 @@ impl Room {
             }
             Op::Forget { sender: gone } if coordinator => self.forget(gone),
             Op::Kicked { sender: gone } if creator => self.forget(gone),
+            Op::Settings(settings) if creator => self.settings = settings,
             // for a song no longer playing, from someone without the right, or for the session
-            Op::Next { .. } | Op::Prev { .. } | Op::Pause { .. } | Op::Resume { .. } | Op::Seek { .. } | Op::Hello { .. } | Op::Snapshot { .. } | Op::Rekey { .. } | Op::Start { .. } | Op::Advanced { .. } | Op::Forget { .. } | Op::Kicked { .. } => {}
+            Op::Next { .. } | Op::Prev { .. } | Op::Pause { .. } | Op::Resume { .. } | Op::Seek { .. } | Op::Hello { .. } | Op::Snapshot { .. } | Op::Rekey { .. } | Op::Start { .. } | Op::Advanced { .. } | Op::Forget { .. } | Op::Kicked { .. } | Op::Settings(_) => {}
         }
     }
 
@@ -864,5 +879,31 @@ mod tests {
         assert_eq!(t.room.members.len(), 3, "only the creator may");
         t.op(0, Op::Kicked { sender: t.ids[2] }, 0);
         assert_eq!(t.room.members.len(), 2);
+    }
+
+    #[test]
+    fn settings_come_from_the_creator_only() {
+        let mut t = T::new(2);
+        let on = Settings { direct: true, discord: true };
+        t.op(1, Op::Settings(on), 0);
+        assert_eq!(t.room.settings, Settings::default(), "only the creator may");
+        t.op(0, Op::Settings(on), 0);
+        assert_eq!(t.room.settings, on);
+    }
+
+    #[test]
+    fn a_room_from_an_older_app_reads_with_default_settings() {
+        let mut v = serde_json::to_value(Room::new()).unwrap();
+        v.as_object_mut().unwrap().remove("settings");
+        let room: Room = serde_json::from_value(v).unwrap();
+        assert_eq!(room.settings, Settings::default());
+    }
+
+    #[test]
+    fn settings_travel_in_a_snapshot() {
+        let mut t = T::new(1);
+        t.op(0, Op::Settings(Settings { direct: true, discord: false }), 0);
+        let copy: Room = serde_json::from_str(&serde_json::to_string(&t.room).unwrap()).unwrap();
+        assert_eq!(copy.settings, Settings { direct: true, discord: false });
     }
 }
