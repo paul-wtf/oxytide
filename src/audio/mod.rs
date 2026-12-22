@@ -121,7 +121,6 @@ pub enum AudioCmd {
     Stop,
     Seek(f64),
     /// Play from `pos` (s) so that it is heard at `at`: a start on an exact frame (jams).
-    #[allow(dead_code, reason = "jams send it; wired into the app in a later step")]
     StartAt { at: Instant, pos: f64 },
     SetVolume(f32),
     ListDevices,
@@ -158,10 +157,8 @@ pub enum AudioEv {
     },
     Paused(bool),
     /// With every `Progress` while playing: `position` is heard at `audible_at`.
-    #[allow(dead_code, reason = "jams read it; wired into the app in a later step")]
     Timing { position: f64, audible_at: Instant },
     /// While the current track waits paused: how much of it is buffered (s), and whether all of it.
-    #[allow(dead_code, reason = "jams read it; wired into the app in a later step")]
     Buffered { track_id: u64, secs: f64, complete: bool },
     /// The next track could not be prepared.
     PreloadFailed { track_id: u64 },
@@ -436,6 +433,8 @@ impl Engine {
     /// Stop every deck (the device stays open).
     fn clear(&mut self) {
         self.send(MixCmd::Clear);
+        // a planned start belongs to the song that goes
+        self.start_at = None;
         self.cur = None;
         self.next = None;
         self.fading.clear();
@@ -523,12 +522,15 @@ impl Engine {
     fn start_at(&mut self, at: Instant, pos: f64, ev: &Events) {
         let Some(cur) = &self.cur else { return };
         let rate = self.output.as_ref().map(|o| o.rate).filter(|_| cur.held.is_none());
-        let off = rate.is_none_or(|r| (cur.position(r) - pos).abs() > 0.02);
+        let deck = rate.map(|r| cur.position(r));
         self.paused = true;
         self.send(MixCmd::Pause(true));
-        if off {
+        // a deck a few ms off starts that much later or sooner instead: a seek costs a moment
+        let shifted = deck.and_then(|d| shifted_start(d, pos, at, Instant::now()));
+        if shifted.is_none() {
             self.seek(pos, ev);
         }
+        let at = shifted.unwrap_or(at);
         match self.output.as_ref().map(|o| o.rate).filter(|_| self.cur.as_ref().is_some_and(|c| c.held.is_none())) {
             Some(rate) => self.resume_at(at, rate),
             // the deck is not in the mixer yet: it starts this way once it is (see start_current)
@@ -692,9 +694,16 @@ impl Engine {
             if let Some(cur) = &self.cur {
                 if cur.announce.is_none() {
                     self.last_progress = Instant::now();
-                    let position = cur.position(rate);
+                    // the position and the clock of the same buffer
+                    let (position, snap) = match &self.output {
+                        Some(o) => {
+                            let (p, s) = o.clock.read_with(|| cur.position(rate));
+                            (p, Some(s))
+                        }
+                        None => (cur.position(rate), None),
+                    };
                     ev.send(AudioEv::Progress { position, duration: cur.duration() });
-                    if let Some(audible_at) = self.output.as_ref().and_then(|o| heard_at(o.clock.read(), output::epoch(), rate)) {
+                    if let Some(audible_at) = snap.and_then(|s| heard_at(s, output::epoch(), rate)) {
                         ev.send(AudioEv::Timing { position, audible_at });
                     }
                 }
@@ -780,7 +789,10 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
         }
         AudioCmd::Halt => engine.clear(),
         AudioCmd::Stop => engine.release_output(),
-        AudioCmd::Seek(pos) => engine.seek(pos, ev),
+        AudioCmd::Seek(pos) => {
+            engine.start_at = None;
+            engine.seek(pos, ev);
+        }
         AudioCmd::StartAt { at, pos } => engine.start_at(at, pos, ev),
         AudioCmd::SetVolume(v) => {
             engine.volume = v;
@@ -986,6 +998,23 @@ fn target_frame(snap: ClockSnap, epoch: Instant, at: Instant, rate: u32, now: In
     snap.frames + frames_in(at.saturating_duration_since(first_heard), rate)
 }
 
+/// The start that has a deck standing at `deck` (s) heard at the spot `pos` would have been at
+/// `at`: `None` if it is too far off for that, or too soon to start any sooner.
+fn shifted_start(deck: f64, pos: f64, at: Instant, now: Instant) -> Option<Instant> {
+    const MOST: f64 = 0.020;
+    const LEAD: Duration = Duration::from_millis(100);
+    let off = deck - pos;
+    if !off.is_finite() || off.abs() > MOST {
+        return None;
+    }
+    let by = Duration::from_secs_f64(off.abs());
+    if off >= 0.0 {
+        Some(at + by)
+    } else {
+        at.checked_sub(by).filter(|t| *t >= now + LEAD)
+    }
+}
+
 /// When the end of the last callback's buffer (where a deck's position stands) is heard.
 fn heard_at(snap: ClockSnap, epoch: Instant, rate: u32) -> Option<Instant> {
     if snap.at_ns == 0 {
@@ -1030,6 +1059,19 @@ mod start_tests {
         let snap = ClockSnap::default();
         let at = now + Duration::from_millis(500);
         assert_eq!(target_frame(snap, now, at, 48_000, now), 24_000);
+    }
+
+    #[test]
+    fn a_deck_a_little_off_moves_the_start_instead() {
+        let now = Instant::now();
+        let at = now + Duration::from_millis(500);
+        // 10 ms ahead: the start waits those 10 ms, and the room's spot is heard at `at`
+        assert_eq!(shifted_start(10.010, 10.0, at, now), Some(at + Duration::from_millis(10)));
+        // 10 ms behind: it starts 10 ms sooner
+        assert_eq!(shifted_start(9.990, 10.0, at, now), at.checked_sub(Duration::from_millis(10)));
+        // too far off, or too soon to move it sooner: seek
+        assert_eq!(shifted_start(10.5, 10.0, at, now), None);
+        assert_eq!(shifted_start(9.990, 10.0, now + Duration::from_millis(30), now), None);
     }
 
     #[test]

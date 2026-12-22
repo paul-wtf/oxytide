@@ -120,6 +120,12 @@ pub struct Settings {
     pub last_source: Option<String>,
     /// Which search hint the last start showed (the next start shows another one).
     pub last_search_hint: usize,
+    /// Jams: the server (`host:port`; empty: none set), the name the others see (empty: the
+    /// account's), and how much earlier this app's sound starts, for headphones that lag (ms,
+    /// read through `jam_offset_ms()`).
+    pub jam_server: String,
+    pub jam_name: String,
+    pub jam_offset_ms: i32,
 }
 
 /// The Winamp look: whether it is on and how it is set up.
@@ -238,6 +244,9 @@ impl Default for Settings {
             normalize: true,
             normalize_album: false,
             stream_quality: StreamQuality::Lossless,
+            jam_server: String::new(),
+            jam_name: String::new(),
+            jam_offset_ms: 0,
             download_quality: StreamQuality::Lossless,
             download_dir: String::new(),
             download_limit_gb: 0.0,
@@ -289,6 +298,11 @@ impl Settings {
         Self::load_from(&Self::path())
     }
 
+    /// The jam offset within its range (±500 ms), whatever the file says.
+    pub fn jam_offset_ms(&self) -> i32 {
+        self.jam_offset_ms.clamp(-JAM_OFFSET_MAX_MS, JAM_OFFSET_MAX_MS)
+    }
+
     fn load_from(path: &std::path::Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else { return Settings::default() };
         #[cfg(unix)]
@@ -338,6 +352,8 @@ pub fn ui_scale(wanted: f32) -> f32 {
 /// egui's own step for a notch of the mouse wheel, in points.
 pub const WHEEL_STEP: f32 = 40.0;
 
+pub const JAM_OFFSET_MAX_MS: i32 = 500;
+
 /// How far a notch of the mouse wheel scrolls (in points) at the speed `wanted`.
 pub fn wheel_step(wanted: f32) -> f32 {
     WHEEL_STEP * if wanted.is_finite() { wanted.clamp(0.5, 5.0) } else { 2.0 }
@@ -367,6 +383,17 @@ mod tests {
         assert!((wheel_step(0.0) - 20.0).abs() < f32::EPSILON);
         assert!((wheel_step(99.0) - 200.0).abs() < f32::EPSILON);
         assert!((wheel_step(f32::NAN) - 80.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn old_settings_without_jam_fields_still_load() {
+        let s: Settings = serde_json::from_str(r#"{"refresh_token": "r", "volume": 0.5}"#).unwrap();
+        assert_eq!(s.refresh_token, "r");
+        assert_eq!((s.jam_server.as_str(), s.jam_name.as_str(), s.jam_offset_ms()), ("", "", 0));
+        let s: Settings = serde_json::from_str(r#"{"jam_offset_ms": 9000}"#).unwrap();
+        assert_eq!(s.jam_offset_ms(), 500);
+        let s: Settings = serde_json::from_str(r#"{"jam_offset_ms": -9000}"#).unwrap();
+        assert_eq!(s.jam_offset_ms(), -500);
     }
 
     #[test]

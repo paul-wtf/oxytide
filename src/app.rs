@@ -1,6 +1,7 @@
 //! The egui application: login, library, search, player, equaliser and settings.
 
 mod eq_view;
+mod jam;
 mod settings_kit;
 mod settings_view;
 mod themes_ui;
@@ -379,6 +380,11 @@ pub struct App {
     unmuted_volume: f32,
     /// The upcoming track handed to the audio engine: (queue index, shuffle position, track id).
     preload: Option<(usize, Option<usize>, u64)>,
+    /// A jam being opened or joined (and whether this app opens it), and the jam once it is on.
+    jam_pending: Option<(crate::jam::Jam, bool)>,
+    jam: Option<Box<jam::JamState>>,
+    /// How long the output takes to play what it is given (ms), as the engine last said.
+    out_latency_ms: u32,
     /// Preloading failed: not again before this moment.
     preload_retry: Option<Instant>,
     updater: Updater,
@@ -607,6 +613,9 @@ impl App {
             unmuted_volume: 0.8,
             preload: None,
             preload_retry: None,
+            jam_pending: None,
+            jam: None,
+            out_latency_ms: 0,
             now_open: false,
             now_tab: NowTab::Lyrics,
             info_for: None,
@@ -845,6 +854,11 @@ impl App {
                 Ev::Home(sections) => {
                     self.home = sections;
                 }
+                Ev::Radio { track_id, tracks } if self.in_jam() => {
+                    if self.radio_for == Some(track_id) {
+                        self.jam_radio(tracks);
+                    }
+                }
                 Ev::Radio { track_id, tracks } => {
                     if self.radio_for == Some(track_id) {
                         let known: HashSet<u64> = self.queue.iter().map(|t| t.id).collect();
@@ -993,6 +1007,12 @@ impl App {
             match ev {
                 // A temporarily missing sink must not stop playback or erase the saved choice.
                 AudioEv::Devices(devices) => self.devices = devices,
+                AudioEv::OutputFailed if self.in_jam() => {
+                    self.loading = None;
+                    self.preload = None;
+                    self.jam_output_failed();
+                    self.toast("Audio output stopped. Trying again in a moment.".into());
+                }
                 AudioEv::OutputFailed => {
                     // A broken output affects the entire queue. Retry this song on Play.
                     self.remember_position();
@@ -1024,6 +1044,7 @@ impl App {
                     if auto && self.loading.is_some() || !auto && self.loading != Some(track.id) {
                         continue;
                     }
+                    let track_id = track.id;
                     self.loading = None;
                     self.stream_failures = 0;
                     if auto {
@@ -1036,10 +1057,13 @@ impl App {
                                 }
                             }
                         }
-                        self.cfg.last_track = Some((*track).clone());
-                        self.cfg.last_source = self.playing_from.clone();
-                        self.cfg.last_position = 0.0;
-                        self.dirty = true;
+                        // nothing of a jam goes to disk
+                        if self.jam.is_none() {
+                            self.cfg.last_track = Some((*track).clone());
+                            self.cfg.last_source = self.playing_from.clone();
+                            self.cfg.last_position = 0.0;
+                            self.dirty = true;
+                        }
                         self.finished = false;
                     }
                     self.discord_track(&track, &quality);
@@ -1064,8 +1088,11 @@ impl App {
                     if start > 0.0 {
                         self.position = start;
                         self.position_at = Instant::now();
-                        self.cfg.last_position = start;
+                        if self.jam.is_none() {
+                            self.cfg.last_position = start;
+                        }
                     }
+                    self.jam_started(track_id, duration, engine_playing, out_rate);
                     self.discord.send(DiscordCmd::SetPlaying {
                         playing: self.playing,
                         position: self.position,
@@ -1087,8 +1114,9 @@ impl App {
                     if !self.scrubbing && self.loading.is_none() {
                         self.position = position;
                         self.position_at = Instant::now();
-                        // the engine only reports while it plays: the button must say so too
-                        if !self.playing && !self.finished {
+                        // the engine only reports while it plays: the button must say so too (in a
+                        // jam it shows the room's state)
+                        if !self.playing && !self.finished && self.jam.is_none() {
                             self.playing = true;
                         }
                     }
@@ -1096,6 +1124,7 @@ impl App {
                         self.duration = duration;
                     }
                 }
+                AudioEv::Paused(paused) if self.in_jam() => self.jam_paused(paused),
                 AudioEv::Paused(paused) => {
                     self.playing = !paused;
                     self.remember_position();
@@ -1105,8 +1134,10 @@ impl App {
                     });
                 }
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
-                // only jams look at these
-                AudioEv::Timing { .. } | AudioEv::Buffered { .. } => {}
+                AudioEv::Timing { position, audible_at } => self.jam_timing(position, audible_at),
+                AudioEv::Buffered { track_id, secs, complete } => self.jam_buffered(track_id, secs, complete),
+                // in a jam the room says when a song is over
+                AudioEv::Ended if self.in_jam() => self.jam_ended(),
                 AudioEv::Ended => {
                     if self.loading.is_none() {
                         self.advance(true);
@@ -1189,8 +1220,14 @@ impl App {
         }
         self.loading = None;
         self.audio.send(AudioCmd::Halt);
-        self.stream_failures += 1;
         let title = self.current.as_ref().map_or_default(|t| t.title.clone());
+        if self.in_jam() {
+            // the room goes on without it here, and on to the next song if nobody can play it
+            self.jam_failed();
+            self.toast(format!("Can't play “{title}” ({message})"));
+            return;
+        }
+        self.stream_failures += 1;
         if self.stream_failures <= 3 && self.cfg.repeat != RepeatMode::One && self.nav().next().is_some() {
             self.toast(format!("Can't play “{title}” ({message}), skipping it"));
             self.advance(true);
@@ -1203,6 +1240,9 @@ impl App {
     fn play_tracks(&mut self, tracks: Vec<Track>, index: usize, source: Option<String>) {
         if tracks.is_empty() {
             return;
+        }
+        if self.in_jam() {
+            return self.jam_play(tracks, index);
         }
         self.playing_from = source;
         if tracks.len() > 1 {
@@ -1219,7 +1259,7 @@ impl App {
     /// Start a whole playlist/album from its beginning, or, with shuffle on,
     /// from a random track.
     fn play_collection_tracks(&mut self, tracks: Vec<Track>, source: Option<String>) {
-        let start = if self.cfg.shuffle { random_below(tracks.len()) } else { 0 };
+        let start = if self.shuffle_on() { random_below(tracks.len()) } else { 0 };
         self.play_tracks(tracks, start, source);
     }
 
@@ -1301,6 +1341,9 @@ impl App {
 
     /// Play one track on its own; TIDAL's radio then keeps the music going.
     fn play_single(&mut self, track: Track) {
+        if self.in_jam() {
+            return self.jam_play(vec![track], 0);
+        }
         self.radio_for = Some(track.id);
         self.net.send(Cmd::Radio { track_id: track.id });
         self.play_tracks(vec![track], 0, None);
@@ -1322,6 +1365,9 @@ impl App {
 
     /// Put a track right after the current one (`next`) or at the end of the queue.
     fn queue_insert(&mut self, track: Track, next: bool) {
+        if self.in_jam() {
+            return self.jam_insert(vec![track], next);
+        }
         if self.queue.is_empty() {
             self.play_single(track);
             return;
@@ -1346,6 +1392,9 @@ impl App {
     fn queue_remove(&mut self, idx: usize) {
         if idx == self.queue_index || idx >= self.queue.len() {
             return;
+        }
+        if self.in_jam() {
+            return self.jam_remove(idx);
         }
         let shuffled = self.shuffled();
         self.queue.remove(idx);
@@ -1373,6 +1422,9 @@ impl App {
     fn queue_jump(&mut self, idx: usize) {
         if idx >= self.queue.len() {
             return;
+        }
+        if self.in_jam() {
+            return self.jam_jump(idx);
         }
         if self.shuffled() {
             if let Some(pos) = self.shuffle_order.iter().position(|&i| i == idx) {
@@ -1406,6 +1458,9 @@ impl App {
     /// Autoplay: while the last song of the queue plays, TIDAL's radio of it is fetched, so
     /// similar songs follow without a gap. Once per song, and not while a repeat mode is on.
     fn keep_queue_going(&mut self) {
+        if self.in_jam() {
+            return self.jam_keep_going();
+        }
         if !self.cfg.autoplay_radio || self.offline || self.finished || self.cfg.repeat != RepeatMode::Off {
             return;
         }
@@ -1419,14 +1474,22 @@ impl App {
     }
 
     fn start_current(&mut self) {
+        self.load_current(true);
+    }
+
+    /// Loads the current song of the queue; `play`: it starts once ready (else it waits paused).
+    fn load_current(&mut self, play: bool) {
         if self.queue.is_empty() {
             return;
         }
         let track = self.queue[self.queue_index].clone();
-        self.cfg.last_track = Some(track.clone());
-        self.cfg.last_source = self.playing_from.clone();
-        self.cfg.last_position = 0.0;
-        self.dirty = true;
+        // nothing of a jam goes to disk
+        if self.jam.is_none() {
+            self.cfg.last_track = Some(track.clone());
+            self.cfg.last_source = self.playing_from.clone();
+            self.cfg.last_position = 0.0;
+            self.dirty = true;
+        }
         // the song of the last session starts where that session stopped (once)
         self.start_seek = self.resume.take().filter(|(id, _)| *id == track.id).map(|(_, at)| at);
         self.current = Some(track.clone());
@@ -1434,8 +1497,10 @@ impl App {
         self.position = self.start_seek.unwrap_or(0.0);
         self.position_at = Instant::now();
         self.duration = f64::from(track.duration);
-        self.playing = true;
-        self.autoplay = true;
+        if self.jam.is_none() {
+            self.playing = play;
+        }
+        self.autoplay = play;
         self.finished = false;
         self.preload = None;
         self.loading = Some(track.id);
@@ -1443,6 +1508,12 @@ impl App {
         self.audio.send(AudioCmd::Halt);
         if let Some(info) = self.downloads.local(track.id) {
             self.stream_ready(track.id, info, false);
+            return;
+        }
+        if self.offline && self.in_jam() {
+            // the room goes on without it here
+            self.loading = None;
+            self.jam_failed();
             return;
         }
         if self.offline {
@@ -1596,10 +1667,17 @@ impl App {
         if self.current.is_none() || self.finished {
             return;
         }
-        let want = self
-            .peek_next()
-            .and_then(|(idx, pos)| self.queue.get(idx).map(|t| (idx, pos, t.id)));
+        let want = if self.in_jam() {
+            self.jam_preload_want()
+        } else {
+            self.peek_next().and_then(|(idx, pos)| self.queue.get(idx).map(|t| (idx, pos, t.id)))
+        };
         if want == self.preload {
+            return;
+        }
+        // the same song moved in the queue: it stays preloaded
+        if want.is_some_and(|w| self.preload.is_some_and(|p| p.2 == w.2)) {
+            self.preload = want;
             return;
         }
         if self.preload.take().is_some() {
@@ -1627,6 +1705,13 @@ impl App {
     }
 
     fn advance(&mut self, auto: bool) {
+        if self.in_jam() {
+            // the end of a song comes from the room
+            if !auto {
+                self.jam_next();
+            }
+            return;
+        }
         if self.queue.is_empty() {
             return;
         }
@@ -1662,6 +1747,9 @@ impl App {
     }
 
     fn previous(&mut self) {
+        if self.in_jam() {
+            return self.jam_previous();
+        }
         if self.queue.is_empty() {
             return;
         }
@@ -1685,6 +1773,9 @@ impl App {
     }
 
     fn toggle_play(&mut self) {
+        if self.in_jam() {
+            return self.jam_toggle();
+        }
         if self.current.is_none() {
             return;
         }
@@ -1700,6 +1791,9 @@ impl App {
     }
 
     fn seek(&mut self, pos: f64) {
+        if self.in_jam() {
+            return self.jam_seek(pos);
+        }
         self.position = pos;
         self.position_at = Instant::now();
         self.cfg.last_position = pos;
@@ -1768,6 +1862,15 @@ impl App {
         }
     }
 
+    /// Shuffle on or off (in a jam: for the room).
+    fn toggle_shuffle(&mut self) {
+        if self.in_jam() {
+            return self.jam_shuffle();
+        }
+        self.cfg.shuffle = !self.cfg.shuffle;
+        self.shuffle_changed();
+    }
+
     fn shuffle_changed(&mut self) {
         if self.cfg.shuffle {
             self.rebuild_shuffle(self.queue_index);
@@ -1779,11 +1882,19 @@ impl App {
     }
 
     fn cycle_repeat(&mut self) {
-        self.cfg.repeat = match self.cfg.repeat {
+        self.set_repeat(match self.repeat_mode() {
             RepeatMode::Off => RepeatMode::All,
             RepeatMode::All => RepeatMode::One,
             RepeatMode::One => RepeatMode::Off,
-        };
+        });
+    }
+
+    /// The repeat mode (in a jam: the room's).
+    fn set_repeat(&mut self, mode: RepeatMode) {
+        if self.in_jam() {
+            return self.jam_repeat(mode);
+        }
+        self.cfg.repeat = mode;
         self.dirty = true;
     }
 
@@ -2490,6 +2601,10 @@ impl App {
     fn tick(&mut self) {
         self.handle_net_events();
         self.handle_audio_events();
+        #[cfg(debug_assertions)]
+        self.jam_hook();
+        self.handle_jam_events();
+        self.jam_follow();
         self.handle_scrobbling();
         self.handle_system();
         self.handle_updates();
@@ -2518,7 +2633,7 @@ impl App {
 
     /// Note where in the song we are, so a restart can continue from there.
     fn remember_position(&mut self) {
-        if self.current.is_some() && !self.finished && self.loading.is_none() && self.duration > 0.0 {
+        if self.current.is_some() && !self.finished && self.loading.is_none() && self.duration > 0.0 && self.jam.is_none() {
             self.cfg.last_position = self.position.clamp(0.0, self.duration);
             self.dirty = true;
         }
@@ -2537,6 +2652,7 @@ impl App {
     }
 
     fn logout(&mut self) {
+        self.jam_leave(None);
         self.cfg.access_token.clear();
         self.cfg.refresh_token.clear();
         self.cfg.user_id = None;
@@ -3026,9 +3142,11 @@ impl App {
             ui.add_space(((h - block) * 0.5).max(0.0));
             ui.allocate_ui_with_layout(egui::vec2(214.0, 42.0), centered, |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                let shuffle_tip = if self.cfg.shuffle { "Shuffle off" } else { "Shuffle on" };
+                let shuffle_on = self.shuffle_on();
+                let repeat = self.repeat_mode();
+                let shuffle_tip = if shuffle_on { "Shuffle off" } else { "Shuffle on" };
                 {
-                    want_shuffle = icon_button(ui, Icon::Shuffle, 30.0, self.cfg.shuffle).on_hover_text(shuffle_tip).clicked();
+                    want_shuffle = icon_button(ui, Icon::Shuffle, 30.0, shuffle_on).on_hover_text(shuffle_tip).clicked();
                 }
                 want_prev = icon_button(ui, Icon::Prev, 30.0, false)
                     .on_hover_text(format!("Previous (Ctrl + {})", icons::ARROW_LEFT))
@@ -3038,7 +3156,7 @@ impl App {
                 want_next = icon_button(ui, Icon::Next, 30.0, false)
                     .on_hover_text(format!("Next (Ctrl + {})", icons::ARROW_RIGHT))
                     .clicked();
-                let repeat_tip = match self.cfg.repeat {
+                let repeat_tip = match repeat {
                     RepeatMode::Off => "Repeat: off",
                     RepeatMode::All => "Repeat: all",
                     RepeatMode::One => "Repeat: this track",
@@ -3046,9 +3164,9 @@ impl App {
                 {
                     want_repeat = icon_button(
                         ui,
-                        Icon::Repeat(self.cfg.repeat == RepeatMode::One),
+                        Icon::Repeat(repeat == RepeatMode::One),
                         30.0,
-                        self.cfg.repeat != RepeatMode::Off,
+                        repeat != RepeatMode::Off,
                     )
                     .on_hover_text(repeat_tip)
                     .clicked();
@@ -3135,8 +3253,7 @@ impl App {
             self.advance(false);
         }
         if want_shuffle {
-            self.cfg.shuffle = !self.cfg.shuffle;
-            self.shuffle_changed();
+            self.toggle_shuffle();
         }
         if want_repeat {
             self.cycle_repeat();

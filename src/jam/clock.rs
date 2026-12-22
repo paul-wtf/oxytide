@@ -45,6 +45,13 @@ pub struct ClockView {
     offset: Option<i64>,
 }
 
+impl Default for ClockView {
+    /// Nothing measured yet.
+    fn default() -> Self {
+        Self { base: Instant::now(), offset: None }
+    }
+}
+
 impl RoomClock for Clock {
     fn offset(&self) -> Option<i64> {
         self.offset
@@ -113,9 +120,6 @@ impl Clock {
         RoomClock::room_now(self, now)
     }
 
-    pub fn to_instant(&self, room_us: u64) -> Option<Instant> {
-        RoomClock::to_instant(self, room_us)
-    }
 }
 
 #[cfg(test)]

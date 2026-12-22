@@ -15,11 +15,18 @@ pub const DRIFT_LOCKOUT: Duration = Duration::from_secs(3);
 /// Buffered audio that counts as ready (s). The spec says 2 s, but a deck's ring holds only about
 /// one second at 96 kHz; the stream keeps loading ahead of it anyway.
 pub const READY_SECS: f64 = 0.5;
+/// A start or correction is planned at least this far ahead: the engine rebuilds its deck for it,
+/// and a start it is not ready for would land late.
+pub const START_MARGIN: Duration = Duration::from_millis(400);
+/// The room may say the next song plays a moment before the engine switched to it by itself.
+pub const GAPLESS_GRACE: Duration = Duration::from_millis(500);
 
+#[derive(Debug)]
 pub enum Action {
     /// Load the song paused at `pos` (s).
-    Load { track: Track, pos: f64 },
-    Preload { track: Track },
+    Load { track: Box<Track>, pos: f64 },
+    /// Have this entry ready, for a gapless start once the current one ends.
+    Preload { entry: EntryId },
     ClearPreload,
     /// Play from `pos` so that it is heard at `at`.
     StartAt { at: Instant, pos: f64 },
@@ -49,6 +56,8 @@ pub struct EngineState {
     pub timing: Option<(f64, Instant)>,
     /// The device was opened again (another rate): align at once. The app clears it after a step.
     pub reopened: bool,
+    /// The engine has no song (it played to the end, or was stopped).
+    pub idle: bool,
 }
 
 #[derive(Default)]
@@ -62,6 +71,11 @@ pub struct Follower {
     started: Option<(EntryId, u64, u64)>,
     preloaded: Option<EntryId>,
     last_fix: Option<Instant>,
+    /// Where the engine waits, not playing (entry, pos bits): loaded or moved there. A start from
+    /// that very spot needs no seek, so it can be as soon as the room says.
+    parked: Option<(EntryId, u64)>,
+    /// The entry whose exact length was told to the room.
+    told_length: Option<EntryId>,
 }
 
 /// Seconds between two room times (µs), negative if `b` comes first.
@@ -98,7 +112,8 @@ impl Follower {
                     self.loaded = Some(id);
                     self.started = None;
                     self.preloaded = None;
-                    out.push(Action::Load { track: entry.track.clone(), pos: *pos });
+                    self.parked = Some((id, pos.to_bits()));
+                    out.push(Action::Load { track: Box::new(entry.track.clone()), pos: *pos });
                     return out;
                 }
                 if !self.reported {
@@ -119,73 +134,120 @@ impl Follower {
             Play::Playing { pos, at, .. } => {
                 let Some(room_now) = clock.room_now(now) else { return out };
                 let expected_now = pos + secs_between(*at, room_now).max(0.0);
-                if self.loaded != Some(id) {
-                    if engine.playing && has_track {
+                let length = room.current().and_then(|e| e.duration_ms.or_else(|| (e.track.duration > 0).then(|| e.track.duration.saturating_mul(1000))));
+                // the engine is at the end of the song by its own count (it ran out, or went on to the
+                // next one), and the room is about to say so: nothing to load
+                let near_end = length.is_some_and(|ms| expected_now >= f64::from(ms) / 1000.0 - GAPLESS_GRACE.as_secs_f64());
+                let other_song = engine.track_id.is_some() && !has_track && engine.playing;
+                if self.loaded == Some(id) && near_end && (engine.idle || other_song) {
+                    return out;
+                }
+                // (a song that failed here stays silent until the room moves on)
+                let reload = self.loaded != Some(id) || (!engine.failed && (engine.idle || other_song));
+                if reload {
+                    let grace_us = u64::try_from(GAPLESS_GRACE.as_micros()).unwrap_or(u64::MAX);
+                    if self.loaded != Some(id) && engine.playing && has_track {
                         // the engine went on to this song by itself (gapless)
                         self.loaded = Some(id);
                         self.preloaded = None;
+                    } else if self.loaded != Some(id) && engine.playing && self.preloaded == Some(id) && room_now < at.saturating_add(grace_us) {
+                        // the room said so first: the engine gets there by itself in a moment
+                        return out;
                     } else {
                         self.loaded = Some(id);
                         self.started = None;
                         self.preloaded = None;
-                        out.push(Action::Load { track: entry.track.clone(), pos: expected_now });
+                        self.parked = Some((id, expected_now.to_bits()));
+                        out.push(Action::Load { track: Box::new(entry.track.clone()), pos: expected_now });
                         return out;
                     }
                 }
                 if engine.failed {
                     return out;
                 }
+                // a start the engine has time to get ready for: at the room's moment, or a margin on
+                // (none if it waits at that very spot already: then it only has to let go)
+                let parked = !engine.playing && self.parked == Some((id, pos.to_bits()));
+                let ready_in = if parked { Duration::ZERO } else { START_MARGIN };
+                let margin_us = u64::try_from(START_MARGIN.as_micros()).unwrap_or(0);
+                let start = match clock.to_instant(*at) {
+                    Some(when) if when >= now + ready_in => Action::StartAt { at: when, pos: *pos },
+                    _ => Action::StartAt { at: now + START_MARGIN, pos: pos + secs_between(*at, room_now + margin_us).max(0.0) },
+                };
                 let anchor = (id, pos.to_bits(), *at);
                 let drift = engine.timing.filter(|_| engine.playing && has_track).and_then(|(heard, heard_at)| {
                     let room_then = clock.room_now(heard_at)?;
                     let expected_then = pos + secs_between(*at, room_then);
-                    Some((expected_then - heard, heard_at))
+                    Some(expected_then - heard)
                 });
+                // a start that the engine cannot keep (nothing to play yet) would only land late
+                let can_start = engine.playing || engine.buffered >= READY_SECS || engine.finished_buffer;
+                if self.started != Some(anchor) && has_track && !can_start {
+                    return out;
+                }
+                // playing, but not yet saying where (it just went on to this song): wait for that
+                if self.started != Some(anchor) && has_track && engine.playing && drift.is_none() {
+                    return out;
+                }
+                if self.started != Some(anchor) && has_track {
+                    self.parked = None;
+                }
                 if self.started == Some(anchor) {
-                    if let Some((off, heard_at)) = drift {
+                    if let Some(off) = drift {
                         let locked = self.last_fix.is_some_and(|t| now.saturating_duration_since(t) < DRIFT_LOCKOUT) && !engine.reopened;
                         if off.abs() > DRIFT_LIMIT && !locked {
                             self.last_fix = Some(now);
-                            let ahead = heard_at.saturating_duration_since(now).as_secs_f64();
-                            out.push(Action::Seek { pos: expected_now + ahead });
+                            out.push(start);
                         }
                     }
                 } else if has_track {
                     self.started = Some(anchor);
-                    if !drift.is_some_and(|(off, _)| off.abs() <= DRIFT_LIMIT) {
+                    if !drift.is_some_and(|off| off.abs() <= DRIFT_LIMIT) {
                         self.last_fix = Some(now);
-                        match clock.to_instant(*at).filter(|_| *at > room_now) {
-                            Some(when) => out.push(Action::StartAt { at: when, pos: *pos }),
-                            None => out.push(Action::StartAt { at: now, pos: expected_now }),
-                        }
+                        out.push(start);
                     }
                 }
             }
             Play::Paused { pos, .. } => {
                 self.started = None;
-                if self.loaded != Some(id) {
+                let other_song = engine.track_id.is_some() && !has_track;
+                if self.loaded != Some(id) || engine.idle || other_song {
                     self.loaded = Some(id);
                     self.preloaded = None;
-                    out.push(Action::Load { track: entry.track.clone(), pos: *pos });
+                    self.parked = Some((id, pos.to_bits()));
+                    out.push(Action::Load { track: Box::new(entry.track.clone()), pos: *pos });
                     return out;
                 }
                 if engine.playing {
                     out.push(Action::Pause);
                 }
-                if engine.timing.is_some_and(|(heard, _)| (heard - pos).abs() > DRIFT_LIMIT) {
+                // to the exact spot: the engine stops a little after the room did, and it reports
+                // nothing while it waits (a seek while paused costs nothing to hear)
+                if self.parked != Some((id, pos.to_bits())) {
+                    self.parked = Some((id, pos.to_bits()));
                     out.push(Action::Seek { pos: *pos });
                 }
             }
         }
         let settled = matches!(room.play, Play::Playing { .. } | Play::Paused { .. }) && self.loaded == Some(id) && clock.offset().is_some();
+        if settled && has_track && entry.duration_ms.is_none() && self.told_length != Some(id) {
+            if let Some(secs) = engine.duration.filter(|d| *d > 0.0) {
+                self.told_length = Some(id);
+                // a song lasts far less than u32::MAX ms
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..u32::MAX")]
+                let ms = (secs * 1000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+                out.push(Action::Report(Op::Length { entry: id, ms }));
+            }
+        }
         if settled {
-            let next = room.next_after(id).filter(|n| *n != id);
+            // one song over and over: it starts again from the room's word, nothing to preload
+            let next = room.next_after(id).filter(|n| *n != id && room.repeat != crate::config::RepeatMode::One);
             if self.preloaded != next {
                 if self.preloaded.is_some() {
                     out.push(Action::ClearPreload);
                 }
-                if let Some(n) = next.and_then(|n| room.queue.iter().find(|e| e.id == n)) {
-                    out.push(Action::Preload { track: n.track.clone() });
+                if let Some(n) = next.filter(|n| room.queue.iter().any(|e| e.id == *n)) {
+                    out.push(Action::Preload { entry: n });
                 }
                 self.preloaded = next;
             }
@@ -223,6 +285,11 @@ mod tests {
 
     fn engine(track: Option<u64>) -> EngineState {
         EngineState { track_id: track, ..EngineState::default() }
+    }
+
+    /// An engine that waits with enough of the song in its buffer.
+    fn buffered(track: u64) -> EngineState {
+        EngineState { track_id: Some(track), buffered: READY_SECS, ..EngineState::default() }
     }
 
     fn preparing(r: &mut Room, entry: u32, pos: f64) {
@@ -291,7 +358,7 @@ mod tests {
         let c = clock(2_000_000);
         let now = Instant::now();
         let room_now = c.room_now(now).unwrap();
-        r.play = Play::Playing { entry: (ME, 1), pos: 3.0, at: room_now + 300_000 };
+        r.play = Play::Playing { entry: (ME, 1), pos: 3.0, at: room_now + 600_000 };
         let mut f = Follower::new();
         let mut e = engine(Some(1));
         f.loaded = Some((ME, 1));
@@ -300,7 +367,7 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].1, 3.0);
         let lead = s[0].0.duration_since(now);
-        assert!(lead.abs_diff(Duration::from_millis(300)) <= Duration::from_micros(2), "{lead:?}");
+        assert!(lead.abs_diff(Duration::from_millis(600)) <= Duration::from_micros(2), "{lead:?}");
         assert!(starts(&f.step(&r, &c, &e, now)).is_empty(), "planned once");
     }
 
@@ -314,10 +381,29 @@ mod tests {
         let mut f = Follower::new();
         let a = f.step(&r, &c, &engine(None), now);
         assert!(matches!(a.as_slice(), [Action::Load { pos, .. }] if (*pos - 15.0).abs() < 0.01), "loaded where it is now");
-        let s = starts(&f.step(&r, &c, &engine(Some(1)), now));
+        let mut e = engine(Some(1));
+        assert!(starts(&f.step(&r, &c, &e, now)).is_empty(), "not before there is something to play");
+        e.buffered = READY_SECS;
+        let s = starts(&f.step(&r, &c, &e, now));
         assert_eq!(s.len(), 1);
-        assert!(s[0].0 <= now + Duration::from_millis(1));
-        assert!((s[0].1 - 15.0).abs() < 0.01, "{}", s[0].1);
+        // a moment ahead, so that the engine is ready for it
+        assert_eq!(s[0].0, now + START_MARGIN);
+        assert!((s[0].1 - 15.0 - START_MARGIN.as_secs_f64()).abs() < 0.01, "{}", s[0].1);
+    }
+
+    #[test]
+    fn a_start_too_soon_is_moved_to_the_margin() {
+        let mut r = room(2);
+        let c = clock(0);
+        let now = Instant::now();
+        let room_now = c.room_now(now).unwrap();
+        r.play = Play::Playing { entry: (ME, 1), pos: 3.0, at: room_now + 100_000 };
+        let mut f = Follower::new();
+        f.loaded = Some((ME, 1));
+        let s = starts(&f.step(&r, &c, &buffered(1), now));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].0, now + START_MARGIN);
+        assert!((s[0].1 - (3.0 + START_MARGIN.as_secs_f64() - 0.1)).abs() < 0.001, "{}", s[0].1);
     }
 
     /// The engine plays song 1 and reports it is `drift` seconds behind the room.
@@ -355,11 +441,15 @@ mod tests {
         let c = clock(0);
         let t0 = Instant::now();
         let mut f = settled(&mut r, &c, t0);
-        let s = seeks(&drifting(&mut f, &r, &c, 0.2, t0));
+        // a correction is a start a moment ahead, not a seek that lands late
+        let a = drifting(&mut f, &r, &c, 0.2, t0);
+        assert_eq!(seeks(&a), Vec::<f64>::new());
+        let s = starts(&a);
         assert_eq!(s.len(), 1);
-        assert!((s[0] - 20.0).abs() < 0.01, "{}", s[0]);
-        assert_eq!(seeks(&drifting(&mut f, &r, &c, 0.2, t0 + Duration::from_secs(1))), Vec::<f64>::new());
-        assert_eq!(seeks(&drifting(&mut f, &r, &c, 0.2, t0 + Duration::from_secs(3))).len(), 1);
+        assert_eq!(s[0].0, t0 + START_MARGIN);
+        assert!((s[0].1 - 20.0 - START_MARGIN.as_secs_f64()).abs() < 0.01, "{}", s[0].1);
+        assert_eq!(starts(&drifting(&mut f, &r, &c, 0.2, t0 + Duration::from_secs(1))).len(), 0);
+        assert_eq!(starts(&drifting(&mut f, &r, &c, 0.2, t0 + Duration::from_secs(3))).len(), 1);
     }
 
     #[test]
@@ -368,14 +458,14 @@ mod tests {
         let c = clock(0);
         let t0 = Instant::now();
         let mut f = settled(&mut r, &c, t0);
-        assert_eq!(seeks(&drifting(&mut f, &r, &c, 0.2, t0)).len(), 1);
+        assert_eq!(starts(&drifting(&mut f, &r, &c, 0.2, t0)).len(), 1);
         let Play::Playing { pos, at, .. } = r.play else { panic!() };
         let now = t0 + Duration::from_secs(1);
         let mut e = engine(Some(1));
         e.playing = true;
         e.reopened = true;
         e.timing = Some((pos + (c.room_now(now).unwrap() - at) as f64 / 1e6 - 0.3, now));
-        assert_eq!(seeks(&f.step(&r, &c, &e, now)).len(), 1);
+        assert_eq!(starts(&f.step(&r, &c, &e, now)).len(), 1);
     }
 
     #[test]
@@ -389,6 +479,9 @@ mod tests {
         r.play = Play::Playing { entry: (ME, 2), pos: 0.0, at: room_now - 100_000 };
         let mut e = engine(Some(2));
         e.playing = true;
+        // right after the switch the engine has not said yet where it is in the new song
+        let a = f.step(&r, &c, &e, now);
+        assert!(starts(&a).is_empty() && seeks(&a).is_empty() && !a.iter().any(|a| matches!(a, Action::Load { .. })), "no restart before it says");
         e.timing = Some((0.1, now));
         let a = f.step(&r, &c, &e, now);
         assert!(starts(&a).is_empty() && seeks(&a).is_empty() && !a.iter().any(|a| matches!(a, Action::Load { .. })), "no restart");
@@ -401,7 +494,7 @@ mod tests {
         let now = Instant::now();
         let mut f = settled(&mut r, &c, now);
         let room_now = c.room_now(now).unwrap();
-        r.play = Play::Playing { entry: (ME, 1), pos: 90.0, at: room_now + 200_000 };
+        r.play = Play::Playing { entry: (ME, 1), pos: 90.0, at: room_now + 600_000 };
         let mut e = engine(Some(1));
         e.playing = true;
         e.timing = Some((20.0, now));
@@ -422,7 +515,177 @@ mod tests {
         e.timing = Some((42.0, now));
         let a = f.step(&r, &c, &e, now);
         assert!(a.iter().any(|a| matches!(a, Action::Pause)));
-        assert!(seeks(&a).is_empty(), "already there");
+        // to the exact spot (the engine stops a little later), so that a resume needs no seek
+        assert_eq!(seeks(&a), vec![42.0]);
+    }
+
+    #[test]
+    fn a_parked_song_starts_on_the_dot() {
+        let mut r = room(2);
+        let c = clock(0);
+        let now = Instant::now();
+        preparing(&mut r, 1, 3.0);
+        let mut f = Follower::new();
+        f.step(&r, &c, &engine(None), now);
+        // everyone is ready: it starts in 50 ms, sooner than a seek could be ready, but the
+        // engine waits at that very spot already
+        let room_now = c.room_now(now).unwrap();
+        r.play = Play::Playing { entry: (ME, 1), pos: 3.0, at: room_now + 50_000 };
+        let s = starts(&f.step(&r, &c, &buffered(1), now));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].1, 3.0);
+        assert!(s[0].0.duration_since(now).abs_diff(Duration::from_millis(50)) <= Duration::from_micros(2));
+    }
+
+    #[test]
+    fn a_resume_starts_on_the_dot() {
+        let mut r = room(2);
+        let c = clock(0);
+        let now = Instant::now();
+        let mut f = settled(&mut r, &c, now);
+        r.play = Play::Paused { entry: (ME, 1), pos: 42.0 };
+        f.step(&r, &c, &engine(Some(1)), now);
+        let room_now = c.room_now(now).unwrap();
+        r.play = Play::Playing { entry: (ME, 1), pos: 42.0, at: room_now + 60_000 };
+        let s = starts(&f.step(&r, &c, &buffered(1), now));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].1, 42.0);
+    }
+
+    #[test]
+    fn a_paused_song_is_moved_once() {
+        let mut r = room(2);
+        let c = clock(0);
+        let now = Instant::now();
+        let mut f = settled(&mut r, &c, now);
+        r.play = Play::Paused { entry: (ME, 1), pos: 0.0 };
+        // the engine reports no timing while paused: the last one stays where it was
+        let mut e = engine(Some(1));
+        e.timing = Some((42.0, now));
+        assert_eq!(seeks(&f.step(&r, &c, &e, now)), vec![0.0]);
+        assert_eq!(seeks(&f.step(&r, &c, &e, now)), Vec::<f64>::new(), "once");
+        // one loaded right there is not moved at all
+        let mut g = Follower::new();
+        g.step(&r, &c, &engine(None), now);
+        assert_eq!(seeks(&g.step(&r, &c, &e, now)), Vec::<f64>::new());
+        r.play = Play::Paused { entry: (ME, 1), pos: 10.0 };
+        assert_eq!(seeks(&f.step(&r, &c, &e, now)), vec![10.0], "moved again");
+    }
+
+    #[test]
+    fn word_of_the_next_song_before_the_engine_got_there_waits() {
+        let mut r = room(2);
+        let c = clock(0);
+        let now = Instant::now();
+        let mut f = settled(&mut r, &c, now);
+        let mut e = engine(Some(1));
+        e.playing = true;
+        f.step(&r, &c, &e, now);
+        // song 2 is preloaded; the coordinator's end came a moment before the engine's own
+        let room_now = c.room_now(now).unwrap();
+        r.play = Play::Playing { entry: (ME, 2), pos: 0.0, at: room_now - 50_000 };
+        let a = f.step(&r, &c, &e, now);
+        assert!(!a.iter().any(|a| matches!(a, Action::Load { .. })), "the engine gets there by itself");
+        // it did not: load it after all
+        let later = now + GAPLESS_GRACE;
+        let a = f.step(&r, &c, &e, later);
+        assert!(a.iter().any(|a| matches!(a, Action::Load { track, .. } if track.id == 2)));
+    }
+
+    #[test]
+    fn a_wrong_song_in_the_engine_is_replaced() {
+        let mut r = room(2);
+        let c = clock(0);
+        let now = Instant::now();
+        let mut f = settled(&mut r, &c, now);
+        // the engine went on to song 2 by itself, but the room plays song 1 again
+        let mut e = engine(Some(2));
+        e.playing = true;
+        let room_now = c.room_now(now).unwrap();
+        r.play = Play::Playing { entry: (ME, 1), pos: 0.0, at: room_now - 1_000_000 };
+        let a = f.step(&r, &c, &e, now + GAPLESS_GRACE);
+        assert!(a.iter().any(|a| matches!(a, Action::Load { track, .. } if track.id == 1)));
+    }
+
+    #[test]
+    fn an_engine_with_nothing_loads_again() {
+        let mut r = room(2);
+        let c = clock(0);
+        let now = Instant::now();
+        let mut f = settled(&mut r, &c, now);
+        let mut e = engine(Some(1));
+        e.idle = true;
+        let a = f.step(&r, &c, &e, now);
+        assert!(matches!(a.as_slice(), [Action::Load { track, pos }] if track.id == 1 && (*pos - 20.0).abs() < 0.01));
+    }
+
+    #[test]
+    fn the_end_of_a_song_waits_for_the_room() {
+        let mut r = room(2);
+        let c = clock(300_000_000);
+        let now = Instant::now();
+        let mut f = settled(&mut r, &c, now);
+        // 199.8 s into a 200 s song: the engine ran out, the room moves on in a moment
+        let room_now = c.room_now(now).unwrap();
+        r.play = Play::Playing { entry: (ME, 1), pos: 0.0, at: room_now - 199_800_000 };
+        f.started = Some(((ME, 1), 0.0f64.to_bits(), room_now - 199_800_000));
+        let mut e = engine(Some(1));
+        e.idle = true;
+        assert!(f.step(&r, &c, &e, now).is_empty());
+    }
+
+    #[test]
+    fn the_exact_length_is_told_once() {
+        let mut r = room(2);
+        let c = clock(0);
+        let now = Instant::now();
+        let mut f = settled(&mut r, &c, now);
+        let mut e = engine(Some(1));
+        e.playing = true;
+        e.duration = Some(25.0);
+        let lengths = |a: &[Action]| a.iter().filter(|a| matches!(a, Action::Report(Op::Length { entry, ms: 25_000 }) if *entry == (ME, 1))).count();
+        assert_eq!(lengths(&f.step(&r, &c, &e, now)), 1);
+        assert_eq!(lengths(&f.step(&r, &c, &e, now)), 0, "once");
+        r.queue[0].duration_ms = Some(25_000);
+        assert_eq!(lengths(&f.step(&r, &c, &e, now)), 0);
+    }
+
+    #[test]
+    fn a_song_that_failed_is_not_loaded_again() {
+        let mut r = room(2);
+        let c = clock(0);
+        let now = Instant::now();
+        let mut f = settled(&mut r, &c, now);
+        let mut e = engine(None);
+        e.failed = true;
+        e.idle = true;
+        assert!(!f.step(&r, &c, &e, now).iter().any(|a| matches!(a, Action::Load { .. })));
+    }
+
+    #[test]
+    fn past_the_end_waits_for_the_room() {
+        let mut r = room(2);
+        let c = clock(300_000_000);
+        let now = Instant::now();
+        let mut f = settled(&mut r, &c, now);
+        // the room thinks the song is still on, 5 s past its end: the coordinator says so soon
+        let room_now = c.room_now(now).unwrap();
+        r.play = Play::Playing { entry: (ME, 1), pos: 0.0, at: room_now - 205_000_000 };
+        let mut e = engine(Some(1));
+        e.idle = true;
+        assert!(!f.step(&r, &c, &e, now).iter().any(|a| matches!(a, Action::Load { .. })));
+    }
+
+    #[test]
+    fn repeating_one_song_preloads_nothing() {
+        let mut r = room(3);
+        r.repeat = crate::config::RepeatMode::One;
+        let c = clock(0);
+        let now = Instant::now();
+        let mut f = settled(&mut r, &c, now);
+        let mut e = engine(Some(1));
+        e.playing = true;
+        assert!(!f.step(&r, &c, &e, now).iter().any(|a| matches!(a, Action::Preload { .. })));
     }
 
     #[test]
@@ -434,12 +697,12 @@ mod tests {
         let mut e = engine(Some(1));
         e.playing = true;
         let a = f.step(&r, &c, &e, now);
-        assert!(a.iter().any(|a| matches!(a, Action::Preload { track } if track.id == 2)));
+        assert!(a.iter().any(|a| matches!(a, Action::Preload { entry } if *entry == (ME, 2))));
         assert!(!f.step(&r, &c, &e, now).iter().any(|a| matches!(a, Action::Preload { .. })), "once");
         r.queue.swap(1, 2);
         let a = f.step(&r, &c, &e, now);
         assert!(a.iter().any(|a| matches!(a, Action::ClearPreload)));
-        assert!(a.iter().any(|a| matches!(a, Action::Preload { track } if track.id == 3)));
+        assert!(a.iter().any(|a| matches!(a, Action::Preload { entry } if *entry == (ME, 3))));
     }
 
     #[test]

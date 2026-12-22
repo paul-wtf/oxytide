@@ -824,14 +824,8 @@ impl App {
                 self.touch();
             }
             Hit::Transport(i) => return self.transport(view, i),
-            Hit::Shuffle => {
-                self.cfg.shuffle = !self.cfg.shuffle;
-                self.shuffle_changed();
-            }
-            Hit::Repeat => {
-                self.cfg.repeat = if self.cfg.repeat == RepeatMode::Off { RepeatMode::All } else { RepeatMode::Off };
-                self.dirty = true;
-            }
+            Hit::Shuffle => self.toggle_shuffle(),
+            Hit::Repeat => self.set_repeat(if self.repeat_mode() == RepeatMode::Off { RepeatMode::All } else { RepeatMode::Off }),
             Hit::EqToggle | Hit::EqClose => {
                 self.cfg.winamp.equalizer = !self.cfg.winamp.equalizer;
                 self.touch();
@@ -929,7 +923,8 @@ impl App {
 
     /// The list sorted by artist and title; the song that plays stays the one that plays.
     fn sort_queue(&mut self, view: &mut WinampView) {
-        if self.queue.len() < 2 {
+        // a jam's queue is everyone's: it is not sorted for one of them
+        if self.queue.len() < 2 || self.in_jam() {
             return;
         }
         let mut items: Vec<(usize, crate::model::Track)> = std::mem::take(&mut self.queue).into_iter().enumerate().collect();
@@ -1126,8 +1121,8 @@ impl App {
             pen.sprite(s::TRANSPORT[i][held(Hit::Transport(i as u8))], x, 88.0);
         }
         pen.sprite(s::EJECT[held(Hit::Transport(5))], 136.0, 89.0);
-        pen.sprite(s::SHUFFLE[toggle(self.cfg.shuffle, Hit::Shuffle)], 164.0, 89.0);
-        pen.sprite(s::REPEAT[toggle(self.cfg.repeat != RepeatMode::Off, Hit::Repeat)], 210.0, 89.0);
+        pen.sprite(s::SHUFFLE[toggle(self.shuffle_on(), Hit::Shuffle)], 164.0, 89.0);
+        pen.sprite(s::REPEAT[toggle(self.repeat_mode() != RepeatMode::Off, Hit::Repeat)], 210.0, 89.0);
     }
 
     /// The clock in the skin font for the rolled-up window: "-3:21" or " 1:05".

@@ -212,7 +212,10 @@ impl App {
                 self.cfg.crossfade_secs = self.cfg.crossfade_secs.clamp(0.1, 30.0);
             }
             if before != (self.cfg.transition, self.cfg.crossfade_secs) {
-                self.audio.send(AudioCmd::SetTransition(self.cfg.transition()));
+                // in a jam songs follow each other without a gap: the setting counts afterwards
+                if !self.in_jam() {
+                    self.audio.send(AudioCmd::SetTransition(self.cfg.transition()));
+                }
                 self.touch();
             }
             divider(ui);

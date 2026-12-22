@@ -24,6 +24,10 @@ pub fn epoch() -> Instant {
 /// When the output plays what: written by the callback once per buffer, read by the engine to
 /// start a song on an exact frame and to date the position it reports.
 ///
+/// A sequence lock spans the whole callback, so that a deck's position read in between (see
+/// [`OutClock::read_with`]) and the clock always belong to the same buffer: otherwise a position
+/// read mid-callback would be dated a buffer off.
+///
 /// Measured on 2026-12-22 (`PipeWire` through ALSA's default device, 44.1 kHz, 1024-sample
 /// buffers): cpal reports the playback instant 27–39 ms after the callback, which fits the buffer
 /// plus the sound server's quantum. Where a host reports nothing (0), a buffer's length stands in.
@@ -51,28 +55,44 @@ pub struct ClockSnap {
 }
 
 impl OutClock {
-    fn write(&self, s: ClockSnap) {
+    /// A callback begins: what it changes is not to be read until it ends.
+    fn begin(&self) {
         self.gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A callback ends: `s` is its buffer.
+    fn end(&self, s: ClockSnap) {
         self.frames.store(s.frames, Ordering::Relaxed);
         self.at_ns.store(s.at_ns, Ordering::Relaxed);
         self.latency_ns.store(s.latency_ns, Ordering::Relaxed);
         self.buffer.store(s.buffer, Ordering::Relaxed);
-        self.gen.fetch_add(1, Ordering::AcqRel);
+        self.gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn read(&self) -> ClockSnap {
+        self.read_with(|| ()).1
+    }
+
+    /// Reads with `f` what the callback changes (a deck's position) and the clock of the same
+    /// buffer. Never waits for long: a callback takes a few hundred microseconds.
+    pub fn read_with<T>(&self, f: impl Fn() -> T) -> (T, ClockSnap) {
         loop {
             let before = self.gen.load(Ordering::Acquire);
+            if !before.is_multiple_of(2) {
+                std::hint::spin_loop();
+                continue;
+            }
+            let value = f();
             let s = ClockSnap {
                 frames: self.frames.load(Ordering::Relaxed),
                 at_ns: self.at_ns.load(Ordering::Relaxed),
                 latency_ns: self.latency_ns.load(Ordering::Relaxed),
                 buffer: self.buffer.load(Ordering::Relaxed),
             };
-            if before.is_multiple_of(2) && self.gen.load(Ordering::Acquire) == before {
-                return s;
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.gen.load(Ordering::Relaxed) == before {
+                return (value, s);
             }
-            std::hint::spin_loop();
         }
     }
 }
@@ -200,10 +220,16 @@ impl Mixer {
         }
     }
 
-    /// A callback begins: its buffer of `buffer` frames is heard `latency_ns` after now
-    /// (`at_ns` after the epoch).
-    fn stamp(&self, at_ns: u64, latency_ns: u64, buffer: u64) {
-        self.clock.write(ClockSnap { frames: self.index, at_ns, latency_ns, buffer });
+    /// A callback begins; the output frame it begins with.
+    fn begin(&self) -> u64 {
+        self.clock.begin();
+        self.index
+    }
+
+    /// The callback that began at frame `start` is done: its buffer of `buffer` frames is heard
+    /// `latency_ns` after the callback ran (`at_ns` after the epoch).
+    fn end(&self, start: u64, at_ns: u64, latency_ns: u64, buffer: u64) {
+        self.clock.end(ClockSnap { frames: start, at_ns, latency_ns, buffer });
     }
 
     fn retire(&mut self, slot: Slot) {
@@ -239,6 +265,11 @@ impl Mixer {
                 MixCmd::Start(slot) => {
                     self.publish();
                     self.crossfade = None;
+                    // a deck put in during a pause is not heard (nor moved on) by the pause's ramp:
+                    // a planned start begins it exactly where it was put
+                    if self.paused {
+                        self.pause_gain = 0.0;
+                    }
                     if let Some(old) = self.current.replace(slot) {
                         self.retire(old);
                     }
@@ -464,7 +495,7 @@ where
                 let latency_ns = stamp.playback.duration_since(&stamp.callback).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(0));
                 // set when the stream was opened, so this only reads it
                 let at_ns = EPOCH.get().map_or(0, |e| u64::try_from(Instant::now().saturating_duration_since(*e).as_nanos()).unwrap_or(0).max(1));
-                mixer.stamp(at_ns, latency_ns, (out.len() / channels) as u64);
+                let start = mixer.begin();
                 mixer.commands();
                 for frame in out.chunks_exact_mut(channels) {
                     let [l, r] = mixer.frame();
@@ -479,6 +510,7 @@ where
                     }
                 }
                 mixer.publish();
+                mixer.end(start, at_ns, latency_ns, (out.len() / channels) as u64);
             },
             move |e| {
                 if broken.load(Ordering::Relaxed) {
@@ -623,6 +655,28 @@ mod tests {
     }
 
     #[test]
+    fn a_new_deck_in_a_pause_is_not_touched() {
+        let (mut m, mut tx, _) = mixer(8192);
+        let _ = tx.push(MixCmd::Pause(false));
+        m.commands();
+        for _ in 0..1000 {
+            m.frame();
+        }
+        // playing: paused, and a new deck comes in (a seek before a planned start)
+        let (mut producer, consumer) = rtrb::RingBuffer::new(8192);
+        for _ in 0..8192 {
+            let _ = producer.push(0.5f32);
+        }
+        let played = Arc::new(AtomicU64::new(0));
+        let _ = tx.push(MixCmd::Pause(true));
+        let _ = tx.push(MixCmd::Start(Slot::new(2, consumer, played.clone(), Arc::default(), 1.0)));
+        m.commands();
+        assert!((0..2000).all(|_| m.frame() == [0.0, 0.0]), "not a sound of it");
+        m.publish();
+        assert_eq!(played.load(Ordering::Relaxed), 0, "it begins where it was put");
+    }
+
+    #[test]
     fn pausing_drops_a_planned_start() {
         let (mut m, mut tx, _) = mixer(8192);
         let _ = tx.push(MixCmd::ResumeAt(100));
@@ -634,12 +688,35 @@ mod tests {
     #[test]
     fn each_callback_stamps_the_clock() {
         let (mut m, _tx, clock) = mixer(8192);
-        m.stamp(1_000_000_000, 20_000_000, 512);
-        for _ in 0..512 {
-            m.frame();
+        for at in [1_000_000_000, 1_010_000_000] {
+            let start = m.begin();
+            for _ in 0..512 {
+                m.frame();
+            }
+            m.publish();
+            m.end(start, at, 21_000_000, 512);
         }
-        m.stamp(1_010_000_000, 21_000_000, 512);
-        let s = clock.read();
-        assert_eq!(s, ClockSnap { frames: 512, at_ns: 1_010_000_000, latency_ns: 21_000_000, buffer: 512 });
+        // the last buffer began at frame 512
+        assert_eq!(clock.read(), ClockSnap { frames: 512, at_ns: 1_010_000_000, latency_ns: 21_000_000, buffer: 512 });
+    }
+
+    #[test]
+    fn a_reading_during_a_callback_is_taken_again() {
+        let clock = OutClock::default();
+        let first = ClockSnap { frames: 0, at_ns: 1, latency_ns: 2, buffer: 3 };
+        let second = ClockSnap { frames: 3, at_ns: 4, latency_ns: 5, buffer: 3 };
+        clock.begin();
+        clock.end(first);
+        let calls = std::cell::Cell::new(0);
+        let (n, snap) = clock.read_with(|| {
+            calls.set(calls.get() + 1);
+            // a callback runs while the deck's position is read
+            if calls.get() == 1 {
+                clock.begin();
+                clock.end(second);
+            }
+            calls.get()
+        });
+        assert_eq!((n, snap), (2, second), "read again, both from the same callback");
     }
 }

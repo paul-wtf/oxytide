@@ -43,6 +43,9 @@ pub enum Op {
     SetShuffle { on: bool, seed: u64 },
     SetRepeat(RepeatMode),
     Ready { prep: u64, duration_ms: u32 },
+    /// The exact length of an entry, from the first member whose engine knows it (a song that
+    /// began without a change, gaplessly, has no `Ready` to bring it).
+    Length { entry: EntryId, ms: u32 },
     Unavailable { prep: u64 },
     /// From the coordinator only, like `Advanced`, `Forget` and `Snapshot`.
     Start { prep: u64, at: u64 },
@@ -268,6 +271,11 @@ impl Room {
                             }
                         }
                     }
+                }
+            }
+            Op::Length { entry, ms } => {
+                if let Some(e) = self.queue.iter_mut().find(|e| e.id == entry).filter(|_| ms > 0) {
+                    e.duration_ms.get_or_insert(ms);
                 }
             }
             Op::Unavailable { prep: p } => {
@@ -759,6 +767,17 @@ mod tests {
         t.op(1, Op::Forget { sender: t.ids[0] }, FORGET_AFTER_US);
         assert_eq!(t.room.creator, Some(t.ids[1]));
         assert_eq!(t.room.members.len(), 2);
+    }
+
+    #[test]
+    fn a_length_is_taken_once() {
+        let mut t = T::new(2);
+        let ids = t.add(0, 2);
+        t.op(1, Op::Length { entry: ids[0], ms: 181_500 }, 0);
+        t.op(0, Op::Length { entry: ids[0], ms: 1 }, 0);
+        t.op(0, Op::Length { entry: ids[1], ms: 0 }, 0);
+        assert_eq!(t.room.queue[0].duration_ms, Some(181_500));
+        assert_eq!(t.room.queue[1].duration_ms, None, "nothing is no length");
     }
 
     #[test]

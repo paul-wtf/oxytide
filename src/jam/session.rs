@@ -73,7 +73,9 @@ pub struct Start {
 
 pub enum JamCmd {
     Op(Op),
-    Latency { output_ms: u32 },
+    /// The own output's latency and the local offset changed (ms).
+    Latency { output_ms: u32, offset_ms: i32 },
+    #[allow(dead_code, reason = "the jam panel sends it (next step)")]
     Kick(SenderId),
     Leave,
     /// Close the connection the hard way, as a broken network would.
@@ -609,7 +611,10 @@ impl<'a> Session<'a> {
                     log::debug!("jam: away, so this was not said");
                 }
             }
-            JamCmd::Latency { output_ms } => self.output_ms = output_ms,
+            JamCmd::Latency { output_ms, offset_ms } => {
+                self.output_ms = output_ms;
+                self.offset_ms = offset_ms;
+            }
             JamCmd::Kick(sender) => self.kick(sender).await,
             JamCmd::Leave => {}
             #[cfg(test)]
