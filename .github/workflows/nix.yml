@@ -1,0 +1,48 @@
+name: Nix
+
+on:
+  push:
+    branches: ["**"]
+    paths: &paths
+      - flake.nix
+      - flake.lock
+      - nix/**
+      - Cargo.toml
+      - Cargo.lock
+      - "*/Cargo.toml"
+      - build.rs
+      - assets/**
+      - .github/workflows/nix.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  flake:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Let the NixOS test use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: system-features = nixos-test benchmark big-parallel kvm
+      - run: nix flake check -L
+      - name: The program finds the libraries it opens at run time
+        run: |
+          nix build -L .#oxytide
+          for lib in libEGL.so.1 libGL.so.1 libxkbcommon.so.0 libxkbcommon-x11.so.0 libwayland-client.so.0 \
+                     libwayland-cursor.so.0 libwayland-egl.so.1 libX11.so.6 libXcursor.so.1 libXi.so.6 libXrandr.so.2; do
+            found=
+            for dir in $(readelf -d result/bin/oxytide | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p' | tr : ' '); do
+              [ -e "$dir/$lib" ] && found=$dir/$lib
+            done
+            echo "$lib: ${found:-MISSING}"
+            [ -n "$found" ]
+          done

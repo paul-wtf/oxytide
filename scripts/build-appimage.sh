@@ -38,18 +38,7 @@ HERE="$(dirname "$(readlink -f "$0")")"
 exec "$HERE/usr/bin/oxytide" "$@"
 APPRUN
 chmod 755 "$appdir/AppRun"
-cat >"$appdir/oxytide.desktop" <<'DESKTOP'
-[Desktop Entry]
-Type=Application
-Name=Oxytide
-Comment=A simple, native TIDAL client
-Exec=oxytide %u
-Icon=oxytide
-Terminal=false
-Categories=AudioVideo;Audio;Player;
-MimeType=x-scheme-handler/spotify;x-scheme-handler/tidal;
-StartupWMClass=oxytide
-DESKTOP
+cp assets/oxytide.desktop "$appdir/oxytide.desktop"
 
 echo "==> packing"
 mkdir -p out/linux

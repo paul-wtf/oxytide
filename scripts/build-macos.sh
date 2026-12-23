@@ -50,36 +50,7 @@ iconutil -c icns "$iconset" -o "$app/Contents/Resources/Oxytide.icns"
 rm -rf "$(dirname "$iconset")"
 
 echo "==> Info.plist (version $version)"
-cat >"$app/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key><string>Oxytide</string>
-  <key>CFBundleDisplayName</key><string>Oxytide</string>
-  <key>CFBundleIdentifier</key><string>io.github.wildespepega.oxytide</string>
-  <key>CFBundleExecutable</key><string>oxytide</string>
-  <key>CFBundleIconFile</key><string>Oxytide</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>$version</string>
-  <key>CFBundleVersion</key><string>$version</string>
-  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>LSMinimumSystemVersion</key><string>11.0</string>
-  <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
-  <key>NSLocalNetworkUsageDescription</key>
-  <string>Oxytide looks for jams of your friends on this network.</string>
-  <key>CFBundleURLTypes</key>
-  <array>
-    <dict>
-      <key>CFBundleURLName</key><string>TIDAL and Spotify links</string>
-      <key>CFBundleURLSchemes</key><array><string>tidal</string><string>spotify</string></array>
-    </dict>
-  </array>
-</dict>
-</plist>
-PLIST
+sed "s/@VERSION@/$version/g" assets/macos/Info.plist >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 
 # Ad hoc: Apple silicon runs only signed code. Without a Developer ID, Gatekeeper still asks
