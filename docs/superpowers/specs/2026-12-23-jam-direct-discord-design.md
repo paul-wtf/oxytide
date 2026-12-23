@@ -163,6 +163,13 @@ computer while this is on.“ (nur beim Ersteller).
 
 ## Teil 3: Über Discord beitreten
 
+> **Entfallen (Entscheidung des Nutzers, 2026-12-23):** Die Probe auf dem echten Status ergab: bei
+> „Listening“ zeigt Discord keinen Beitreten-Knopf, nur bei „Playing“ („Ask to Join“, die Anfrage
+> kam als `ACTIVITY_JOIN_REQUEST` an). „Playing“ statt „Listening“ will der Nutzer nicht, einen
+> Link-Knopf mit sichtbarem Code auch nicht. Es bleibt bei Codes; die Party-Anzeige bleibt. Der
+> Schalter „Join from Discord“ und `Settings.discord` sind entfernt. Der Rest dieses Teils ist nur
+> noch Hintergrund.
+
 **Vorbedingung:** Ob Discord bei einem „Listening“-Status überhaupt einen Beitreten-Knopf zeigt,
 ist nicht belegt. Vor dem Bau von Teil 3 wird das mit einer Wegwerf-Activity (Party +
 `secrets.join`, ohne Knopf) geprüft; dazu braucht es den echten Discord-Status des Nutzers und ein

@@ -1363,7 +1363,7 @@ mod tests {
         Jam::start(Start { place, code, name: name.into(), output_latency_ms: 20, offset_ms: 0, settings })
     }
 
-    const DIRECT: Settings = Settings { direct: true, discord: false };
+    const DIRECT: Settings = Settings { direct: true };
 
     /// Rooms on this computer answer on UDP 7744, and only one of them can: one test at a time.
     fn lan_port() -> std::sync::MutexGuard<'static, ()> {

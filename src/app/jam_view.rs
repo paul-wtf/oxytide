@@ -21,11 +21,7 @@ const SERVER_HELP: &str = "Leave empty for the built-in server. To jam on your l
 const FIREWALL_NOTICE: &str = "Windows may ask to allow Oxytide through the firewall.";
 const DIRECT_TITLE: &str = "Connect directly";
 const DIRECT_HELP: &str = "Your friends connect straight to you; the server only introduces you. Falls back to the server if your networks don't allow it.";
-const DISCORD_TITLE: &str = "Join from Discord";
-const DISCORD_HELP: &str = "Friends see a Join button on your Discord status. Discord gets the jam code.";
 const NEEDS_SERVER: &str = "Needs a server";
-const DISCORD_OFF: &str = "Turn on the Discord status first";
-const COMING_SOON: &str = "Coming soon";
 const LIVES_HERE: &str = "The jam lives on your computer while this is on.";
 
 /// Why connecting directly cannot be switched on, if it cannot.
@@ -33,22 +29,9 @@ fn direct_blocked(server: &str) -> Option<&'static str> {
     server.trim().is_empty().then_some(NEEDS_SERVER)
 }
 
-/// Why joining from Discord cannot be switched on: on the local network, everyone's Discord
-/// friends would see a button that only works at home.
-#[allow(clippy::unnecessary_wraps, reason = "until joining from Discord is there (plan Task 9), it is always blocked")]
-fn discord_blocked(server: &str, status_on: bool) -> Option<&'static str> {
-    if server.trim().is_empty() {
-        Some(NEEDS_SERVER)
-    } else if !status_on {
-        Some(DISCORD_OFF)
-    } else {
-        Some(COMING_SOON)
-    }
-}
-
-/// The settings a jam starts with, from the start dialog's switches (what cannot be on is off).
-fn start_settings(server: &str, direct: bool, discord: bool, status_on: bool) -> Settings {
-    Settings { direct: direct && direct_blocked(server).is_none(), discord: discord && discord_blocked(server, status_on).is_none() }
+/// The settings a jam starts with, from the start dialog's switch (what cannot be on is off).
+fn start_settings(server: &str, direct: bool) -> Settings {
+    Settings { direct: direct && direct_blocked(server).is_none() }
 }
 
 /// A switch with a BETA badge, its help, and why it is grey if it is. True when it changed.
@@ -162,7 +145,7 @@ impl App {
                     _ => (Some(Dialog::JamJoin { code, server, error }), None),
                 }
             }
-            Dialog::JamStart { mut name, mut server, mut direct, mut discord } => {
+            Dialog::JamStart { mut name, mut server, mut direct } => {
                 ui.heading("Start a jam");
                 ui.add_space(8.0);
                 let asks_name = self.cfg.jam_name.trim().is_empty();
@@ -182,11 +165,6 @@ impl App {
                     self.cfg.jam_direct = direct;
                     self.touch();
                 }
-                ui.add_space(6.0);
-                if beta_switch(ui, &mut discord, DISCORD_TITLE, DISCORD_HELP, discord_blocked(&server, self.cfg.discord)) {
-                    self.cfg.jam_discord = discord;
-                    self.touch();
-                }
                 ui.add_space(10.0);
                 notices(ui, server.trim().is_empty());
                 ui.add_space(10.0);
@@ -197,12 +175,12 @@ impl App {
                         self.cfg.jam_name = name.trim().to_string();
                         self.touch();
                     }
-                    let settings = start_settings(&server, direct, discord, self.cfg.discord);
+                    let settings = start_settings(&server, direct);
                     (None, Some(JamDone::Go(JamIntent::Start { server, settings })))
                 } else if cancel {
                     (None, None)
                 } else {
-                    (Some(Dialog::JamStart { name, server, direct, discord }), None)
+                    (Some(Dialog::JamStart { name, server, direct }), None)
                 }
             }
             Dialog::JamName { mut name, then } => {
@@ -357,13 +335,11 @@ impl App {
             });
             egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 0 }).show(ui, |ui| {
                 let server_text = server.as_deref().unwrap_or_default();
-                // only the creator changes them (why one is grey is the creator's matter); everyone
-                // sees them as they are
-                let (direct_why, discord_why) = if creator { (direct_blocked(server_text), discord_blocked(server_text, self.cfg.discord)) } else { (None, None) };
+                // only the creator changes it (why it is grey is the creator's matter); everyone sees
+                // it as it is
+                let direct_why = if creator { direct_blocked(server_text) } else { None };
                 ui.add_enabled_ui(creator, |ui| {
                     beta_switch(ui, &mut settings.direct, DIRECT_TITLE, DIRECT_HELP, direct_why);
-                    ui.add_space(4.0);
-                    beta_switch(ui, &mut settings.discord, DISCORD_TITLE, DISCORD_HELP, discord_why);
                 });
                 ui.add_space(4.0);
                 if creator && room.settings.direct {
@@ -468,10 +444,9 @@ mod tests {
     #[test]
     fn starting_takes_the_dialogs_settings() {
         use crate::jam::room::Settings;
-        assert_eq!(start_settings("jam.example.org", true, false, true), Settings { direct: true, discord: false });
+        assert_eq!(start_settings("jam.example.org", true), Settings { direct: true });
         // without a server there is nothing to connect directly through
-        assert_eq!(start_settings("", true, false, true), Settings::default());
-        // (joining from Discord comes in a later step)
-        assert_eq!(start_settings("jam.example.org", false, true, true), Settings::default());
+        assert_eq!(start_settings("", true), Settings::default());
+        assert_eq!(start_settings("jam.example.org", false), Settings::default());
     }
 }

@@ -174,8 +174,8 @@ enum Dialog {
     /// Join a jam: the code as typed, the server (empty: the local network), why it failed last.
     JamJoin { code: String, server: String, error: Option<String> },
     /// Start a jam: the name (asked only while there is none), the server (empty: the local
-    /// network), and the switches.
-    JamStart { name: String, server: String, direct: bool, discord: bool },
+    /// network), and whether friends connect directly.
+    JamStart { name: String, server: String, direct: bool },
     /// A name to go by in jams, asked before the first one; then what was asked for.
     JamName { name: String, then: jam::JamIntent },
     /// The creator removes someone (asked first).
@@ -2956,7 +2956,7 @@ impl App {
             self.jam_tab = true;
         } else if start_jam {
             self.profile_menu_open = false;
-            self.dialog = Some(Dialog::JamStart { name: String::new(), server: self.cfg.jam_server().to_string(), direct: self.cfg.jam_direct, discord: self.cfg.jam_discord });
+            self.dialog = Some(Dialog::JamStart { name: String::new(), server: self.cfg.jam_server().to_string(), direct: self.cfg.jam_direct });
         } else if join_jam {
             self.profile_menu_open = false;
             self.dialog = Some(Dialog::JamJoin { code: String::new(), server: self.cfg.jam_server().to_string(), error: None });
@@ -7112,7 +7112,7 @@ mod debug_shot {
                 match std::env::var("OXYTIDE_SHOT_DIALOG").as_deref() {
                     Ok("jamjoin") => self.dialog = Some(super::Dialog::JamJoin { code: "7K3M-Q9XA-B2CD-".into(), server: self.cfg.jam_server().to_string(), error: None }),
                     Ok("jamname") => self.dialog = Some(super::Dialog::JamName { name: String::new(), then: super::jam::JamIntent::Start { server: self.cfg.jam_server().to_string(), settings: crate::jam::room::Settings::default() } }),
-                    Ok("jamstart") => self.dialog = Some(super::Dialog::JamStart { name: String::new(), server: self.cfg.jam_server().to_string(), direct: true, discord: false }),
+                    Ok("jamstart") => self.dialog = Some(super::Dialog::JamStart { name: String::new(), server: self.cfg.jam_server().to_string(), direct: true }),
                     _ => {}
                 }
                 if let Some(open) = self.shot.sidebar {

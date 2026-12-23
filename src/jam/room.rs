@@ -59,13 +59,12 @@ pub enum Op {
     Settings(Settings),
 }
 
-/// How a jam is reached, as its creator set it (both beta).
+/// How a jam is reached, as its creator set it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct Settings {
-    /// The jam lives on the creator's computer; the server only introduces everyone.
+    /// The jam lives on the creator's computer; the server only introduces everyone (beta).
     pub direct: bool,
-    /// Friends can join from a member's Discord status.
-    pub discord: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -884,7 +883,7 @@ mod tests {
     #[test]
     fn settings_come_from_the_creator_only() {
         let mut t = T::new(2);
-        let on = Settings { direct: true, discord: true };
+        let on = Settings { direct: true };
         t.op(1, Op::Settings(on), 0);
         assert_eq!(t.room.settings, Settings::default(), "only the creator may");
         t.op(0, Op::Settings(on), 0);
@@ -902,8 +901,8 @@ mod tests {
     #[test]
     fn settings_travel_in_a_snapshot() {
         let mut t = T::new(1);
-        t.op(0, Op::Settings(Settings { direct: true, discord: false }), 0);
+        t.op(0, Op::Settings(Settings { direct: true }), 0);
         let copy: Room = serde_json::from_str(&serde_json::to_string(&t.room).unwrap()).unwrap();
-        assert_eq!(copy.settings, Settings { direct: true, discord: false });
+        assert_eq!(copy.settings, Settings { direct: true });
     }
 }

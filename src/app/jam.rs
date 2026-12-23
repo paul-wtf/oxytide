@@ -492,7 +492,7 @@ impl App {
                     Some(("seek", pos)) => self.seek(pos.parse().unwrap_or(0.0)),
                     Some(("direct", on)) => {
                         if let Some(state) = &self.jam {
-                            state.jam.send(JamCmd::Settings(Settings { direct: on == "on", ..state.room.settings }));
+                            state.jam.send(JamCmd::Settings(Settings { direct: on == "on" }));
                         }
                     }
                     Some(("kick", name)) => {
@@ -527,7 +527,7 @@ impl App {
         DONE.store(true, Ordering::Relaxed);
         let place = if place == "lan" { Where::Lan } else { Where::Server(place) };
         // `OXYTIDE_JAM_DIRECT`: the one who opens it hosts it (a direct jam)
-        let settings = Settings { direct: std::env::var_os("OXYTIDE_JAM_DIRECT").is_some(), discord: false };
+        let settings = Settings { direct: std::env::var_os("OXYTIDE_JAM_DIRECT").is_some() };
         self.jam_start(place, code, settings);
     }
 

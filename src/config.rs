@@ -126,10 +126,9 @@ pub struct Settings {
     pub jam_server: String,
     pub jam_name: String,
     pub jam_offset_ms: i32,
-    /// Jams: the start dialog's switches as last set (preferences, not jam data): friends connect
-    /// straight to this app, and join from Discord.
+    /// Jams: the start dialog's switch as last set (a preference, not jam data): friends connect
+    /// straight to this app.
     pub jam_direct: bool,
-    pub jam_discord: bool,
 }
 
 /// The Winamp look: whether it is on and how it is set up.
@@ -252,7 +251,6 @@ impl Default for Settings {
             jam_name: String::new(),
             jam_offset_ms: 0,
             jam_direct: false,
-            jam_discord: false,
             download_quality: StreamQuality::Lossless,
             download_dir: String::new(),
             download_limit_gb: 0.0,
@@ -422,10 +420,10 @@ mod tests {
     }
 
     #[test]
-    fn old_settings_have_the_beta_switches_off() {
+    fn old_settings_have_the_beta_switch_off() {
         let s: Settings = serde_json::from_str(r#"{"refresh_token": "r", "jam_server": "jam.example.org"}"#).unwrap();
-        assert!(!s.jam_direct && !s.jam_discord);
-        assert!(!Settings::default().jam_direct && !Settings::default().jam_discord);
+        assert!(!s.jam_direct);
+        assert!(!Settings::default().jam_direct);
     }
 
     #[test]
