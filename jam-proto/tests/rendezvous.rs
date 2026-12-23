@@ -267,6 +267,8 @@ async fn the_server_never_answers_a_probe() {
 }
 
 #[tokio::test]
+// (it sends from 127.0.0.2 to 127.0.0.4: only Linux has all of 127/8 on its loopback)
+#[cfg_attr(not(target_os = "linux"), ignore = "needs 127.0.0.2 to 127.0.0.4 on the loopback")]
 async fn probes_from_more_addresses_than_it_keeps_track_of_are_ignored() {
     let limits = Limits { max_probers: 2, ..Limits::default() };
     let (_relay, addr) = start(limits).await;
