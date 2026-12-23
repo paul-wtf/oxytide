@@ -2281,6 +2281,12 @@ impl App {
         self.toast = Some((message, Instant::now()));
     }
 
+    /// A toast that shows a secret (a jam code): the log gets only `logged`.
+    fn toast_secret(&mut self, message: String, logged: &str) {
+        log::info!("{logged}");
+        self.toast = Some((message, Instant::now()));
+    }
+
     /// Look for new versions and install them when asked (or when automatic).
     fn handle_updates(&mut self) {
         let started = *self.update.started.get_or_insert_with(Instant::now);

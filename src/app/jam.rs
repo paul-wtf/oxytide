@@ -584,7 +584,8 @@ impl App {
                     }
                 }
                 JamEv::NewCode(code) => {
-                    self.toast(format!("New jam code: {}", code.display()));
+                    // (the code is a secret: not in the log)
+                    self.toast_secret(format!("New jam code: {}", code.display()), "The jam has a new code");
                     if let Some(s) = &mut self.jam {
                         s.code = code;
                     }

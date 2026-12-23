@@ -363,6 +363,8 @@ struct Way {
     link: Option<GuestLink>,
     /// Try punching through (off once it failed in this session: straight to the tunnel).
     punch: bool,
+    /// Look on the local network too.
+    lan: bool,
     path: Option<Path>,
     /// What the window was told last (`told_yet` once it was told anything).
     told: Option<Path>,
@@ -371,9 +373,10 @@ struct Way {
 
 impl Way {
     fn new() -> Self {
-        // (debug builds: `OXYTIDE_JAM_NO_PUNCH` tries the tunnel, as a NAT would make it)
-        let punch = !(cfg!(debug_assertions) && std::env::var_os("OXYTIDE_JAM_NO_PUNCH").is_some());
-        Self { link: None, punch, path: None, told: None, told_yet: false }
+        // (debug builds: `OXYTIDE_JAM_NO_PUNCH` tries the tunnel, as a NAT would make it;
+        // `OXYTIDE_JAM_NO_LAN` does not look on the local network, for trying it on one computer)
+        let off = |name: &str| cfg!(debug_assertions) && std::env::var_os(name).is_some();
+        Self { link: None, punch: !off("OXYTIDE_JAM_NO_PUNCH"), lan: !off("OXYTIDE_JAM_NO_LAN"), path: None, told: None, told_yet: false }
     }
 }
 
@@ -386,7 +389,7 @@ async fn join(to: &Target, room: RoomId, create: bool, clock: &Clock, way: &mut 
             Ok((conn, w))
         }
         Answer::Hosted(token, r, w) => {
-            let reached = direct::reach((r, w), token, room, &mut way.link, way.punch, true).await.map_err(Refused::Unreachable)?;
+            let reached = direct::reach((r, w), token, room, &mut way.link, way.punch, way.lan).await.map_err(Refused::Unreachable)?;
             if reached.path == Path::Tunnel {
                 way.punch = false;
             }
@@ -800,6 +803,11 @@ impl<'a> Session<'a> {
         if !self.way.told_yet || self.way.told != self.way.path {
             self.way.told_yet = true;
             self.way.told = self.way.path;
+            log::debug!("jam: reached {}", self.way.path.map_or("through the server", |p| match p {
+                Path::Direct => "directly",
+                Path::Tunnel => "through the tunnel",
+                Path::Lan => "on the local network",
+            }));
             self.out.send(JamEv::Path(self.way.path));
         }
         self.sent = 0;
