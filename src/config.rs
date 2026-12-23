@@ -120,7 +120,7 @@ pub struct Settings {
     pub last_source: Option<String>,
     /// Which search hint the last start showed (the next start shows another one).
     pub last_search_hint: usize,
-    /// Jams: the server (`host:port`; empty: none set), the name the others see (empty: the
+    /// Jams: the server (`host:port`; empty: the built-in one, read through `jam_server()`), the name the others see (empty: the
     /// account's), and how much earlier this app's sound starts, for headphones that lag (ms,
     /// read through `jam_offset_ms()`).
     pub jam_server: String,
@@ -304,6 +304,14 @@ impl Settings {
         Self::load_from(&Self::path())
     }
 
+    /// The jam server to start and join with: the one set, or else the built-in one.
+    pub fn jam_server(&self) -> &str {
+        match self.jam_server.trim() {
+            "" => DEFAULT_JAM_SERVER,
+            set => set,
+        }
+    }
+
     /// The jam offset within its range (±500 ms), whatever the file says.
     pub fn jam_offset_ms(&self) -> i32 {
         self.jam_offset_ms.clamp(-JAM_OFFSET_MAX_MS, JAM_OFFSET_MAX_MS)
@@ -359,6 +367,8 @@ pub fn ui_scale(wanted: f32) -> f32 {
 pub const WHEEL_STEP: f32 = 40.0;
 
 pub const JAM_OFFSET_MAX_MS: i32 = 500;
+/// The jam server used while none is set (replaceable in Settings, Jam).
+pub const DEFAULT_JAM_SERVER: &str = "jam.nein.live:25660";
 
 /// How far a notch of the mouse wheel scrolls (in points) at the speed `wanted`.
 pub fn wheel_step(wanted: f32) -> f32 {
@@ -400,6 +410,15 @@ mod tests {
         assert_eq!(s.jam_offset_ms(), 500);
         let s: Settings = serde_json::from_str(r#"{"jam_offset_ms": -9000}"#).unwrap();
         assert_eq!(s.jam_offset_ms(), -500);
+    }
+
+    #[test]
+    fn an_empty_jam_server_means_the_built_in_one() {
+        assert_eq!(Settings::default().jam_server(), "jam.nein.live:25660");
+        let s: Settings = serde_json::from_str(r#"{"jam_server": "  "}"#).unwrap();
+        assert_eq!(s.jam_server(), DEFAULT_JAM_SERVER);
+        let s: Settings = serde_json::from_str(r#"{"jam_server": " jam.example.org:9000 "}"#).unwrap();
+        assert_eq!(s.jam_server(), "jam.example.org:9000");
     }
 
     #[test]

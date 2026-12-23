@@ -2956,10 +2956,10 @@ impl App {
             self.jam_tab = true;
         } else if start_jam {
             self.profile_menu_open = false;
-            self.dialog = Some(Dialog::JamStart { name: String::new(), server: self.cfg.jam_server.clone(), direct: self.cfg.jam_direct, discord: self.cfg.jam_discord });
+            self.dialog = Some(Dialog::JamStart { name: String::new(), server: self.cfg.jam_server().to_string(), direct: self.cfg.jam_direct, discord: self.cfg.jam_discord });
         } else if join_jam {
             self.profile_menu_open = false;
-            self.dialog = Some(Dialog::JamJoin { code: String::new(), server: self.cfg.jam_server.clone(), error: None });
+            self.dialog = Some(Dialog::JamJoin { code: String::new(), server: self.cfg.jam_server().to_string(), error: None });
         } else if clicked_away {
             self.profile_menu_open = false;
         }
@@ -7110,9 +7110,9 @@ mod debug_shot {
                 // `OXYTIDE_SHOT_JAMTAB`: the queue panel on its jam tab (once a jam is on)
                 self.jam_tab = std::env::var_os("OXYTIDE_SHOT_JAMTAB").is_some();
                 match std::env::var("OXYTIDE_SHOT_DIALOG").as_deref() {
-                    Ok("jamjoin") => self.dialog = Some(super::Dialog::JamJoin { code: "7K3M-Q9XA-B2CD-".into(), server: self.cfg.jam_server.clone(), error: None }),
-                    Ok("jamname") => self.dialog = Some(super::Dialog::JamName { name: String::new(), then: super::jam::JamIntent::Start { server: self.cfg.jam_server.clone(), settings: crate::jam::room::Settings::default() } }),
-                    Ok("jamstart") => self.dialog = Some(super::Dialog::JamStart { name: String::new(), server: self.cfg.jam_server.clone(), direct: true, discord: false }),
+                    Ok("jamjoin") => self.dialog = Some(super::Dialog::JamJoin { code: "7K3M-Q9XA-B2CD-".into(), server: self.cfg.jam_server().to_string(), error: None }),
+                    Ok("jamname") => self.dialog = Some(super::Dialog::JamName { name: String::new(), then: super::jam::JamIntent::Start { server: self.cfg.jam_server().to_string(), settings: crate::jam::room::Settings::default() } }),
+                    Ok("jamstart") => self.dialog = Some(super::Dialog::JamStart { name: String::new(), server: self.cfg.jam_server().to_string(), direct: true, discord: false }),
                     _ => {}
                 }
                 if let Some(open) = self.shot.sidebar {

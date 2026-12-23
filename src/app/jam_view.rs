@@ -6,7 +6,7 @@ use eframe::egui::{self, RichText, Ui};
 use super::jam::{clip_chars, invitation, read_invitation, JamIntent};
 use super::settings_kit::{divider, note, page_header, row, row_below, section};
 use super::{pointer_on_hover, App, Dialog, TEXT_DIM};
-use crate::config::JAM_OFFSET_MAX_MS;
+use crate::config::{DEFAULT_JAM_SERVER, JAM_OFFSET_MAX_MS};
 use crate::jam::code::Code;
 use crate::jam::direct::Path;
 use crate::jam::room::{Member, Settings};
@@ -17,6 +17,7 @@ use crate::ui::{self, icons};
 /// The longest name in a jam (characters).
 const NAME_MAX: usize = 32;
 const IP_NOTICE: &str = "Everyone in the jam, and the server if you use one, can see your IP address. Each person streams with their own TIDAL account.";
+const SERVER_HELP: &str = "Leave empty for the built-in server. To jam on your local network, clear the server when you start or join a jam. See docs/jam-server.md to run your own.";
 const FIREWALL_NOTICE: &str = "Windows may ask to allow Oxytide through the firewall.";
 const DIRECT_TITLE: &str = "Connect directly";
 const DIRECT_HELP: &str = "Your friends connect straight to you; the server only introduces you. Falls back to the server if your networks don't allow it.";
@@ -420,8 +421,8 @@ impl App {
         let mut changed = false;
         let width = (ui.available_width() - 40.0).clamp(160.0, 420.0);
         section(ui, "Connection", |ui| {
-            row_below(ui, "Server", "Leave empty to jam on your local network. See docs/jam-server.md to run your own.", |ui| {
-                changed |= ui::glass_input(ui, egui::Id::new("jam_server_setting"), &mut self.cfg.jam_server, "host:port", width, 1, 14.5).changed();
+            row_below(ui, "Server", SERVER_HELP, |ui| {
+                changed |= ui::glass_input(ui, egui::Id::new("jam_server_setting"), &mut self.cfg.jam_server, DEFAULT_JAM_SERVER, width, 1, 14.5).changed();
             });
         });
         section(ui, "You", |ui| {
