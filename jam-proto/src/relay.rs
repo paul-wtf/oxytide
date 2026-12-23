@@ -49,11 +49,14 @@ pub struct Limits {
     pub bytes_per_sec: u32,
     /// UDP probes from one address per second; more are ignored.
     pub max_probes_per_ip: u32,
+    /// Addresses whose probes are counted each second (a sender can claim any address over UDP);
+    /// probes from more are ignored until the next second.
+    pub max_probers: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_rooms: 256, max_members: 16, max_per_ip: 8, frames_per_sec: 50, bytes_per_sec: 2 << 20, max_probes_per_ip: 20 }
+        Self { max_rooms: 256, max_members: 16, max_per_ip: 8, frames_per_sec: 50, bytes_per_sec: 2 << 20, max_probes_per_ip: 20, max_probers: 4096 }
     }
 }
 
@@ -193,8 +196,12 @@ impl Relay {
             s.probe_window = Some(now);
             s.probes.clear();
         }
-        // (cleared every second, and only grows by those who probe)
-        let count = s.probes.entry(IpAddr::V4(*addr.ip())).or_insert(0);
+        // (cleared every second, and at most `max_probers` long until then)
+        let ip = IpAddr::V4(*addr.ip());
+        if s.probes.len() >= self.limits.max_probers && !s.probes.contains_key(&ip) {
+            return;
+        }
+        let count = s.probes.entry(ip).or_insert(0);
         if *count >= self.limits.max_probes_per_ip {
             return;
         }

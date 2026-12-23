@@ -265,3 +265,23 @@ async fn the_server_never_answers_a_probe() {
     let mut buf = [0u8; 64];
     assert!(timeout(Duration::from_millis(300), s.recv_from(&mut buf)).await.is_err());
 }
+
+#[tokio::test]
+async fn probes_from_more_addresses_than_it_keeps_track_of_are_ignored() {
+    let limits = Limits { max_probers: 2, ..Limits::default() };
+    let (_relay, addr) = start(limits).await;
+    let (mut host, host_token, _) = Client::hosting(addr, ROOM).await;
+    // two others probe first (with tokens nobody holds), filling what this second is kept of
+    for ip in ["127.0.0.2", "127.0.0.3"] {
+        let s = UdpSocket::bind((ip, 0)).await.unwrap();
+        s.send_to(&probe(&[7; 16]), addr).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let s = UdpSocket::bind("127.0.0.4:0").await.unwrap();
+    s.send_to(&probe(&host_token), addr).await.unwrap();
+    assert!(timeout(Duration::from_millis(300), host.next()).await.is_err(), "a third address was heard");
+    // the next second it is heard again
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    s.send_to(&probe(&host_token), addr).await.unwrap();
+    assert!(matches!(timeout(Duration::from_secs(2), host.next()).await, Ok(Some(ToClient::Seen { .. }))));
+}

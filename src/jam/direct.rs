@@ -47,6 +47,10 @@ const FIRST_FRAME: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(5);
 const QUIC_IDLE: Duration = Duration::from_secs(15);
 const QUIC_KEEP_ALIVE: Duration = Duration::from_secs(5);
+/// Streams one QUIC connection may have open at once.
+const STREAMS_PER_CONNECTION: u32 = 4;
+/// QUIC connections a host keeps per way into its room (gone guests' linger until they time out).
+const CONNECTIONS_PER_WAY_IN: usize = 2;
 /// How long a closing endpoint may take to tell the other side.
 const GOODBYE: Duration = Duration::from_millis(500);
 
@@ -163,6 +167,9 @@ fn transport() -> Arc<quinn::TransportConfig> {
     // (15 s fit in QUIC's idle timeout type: this cannot fail)
     t.max_idle_timeout(quinn::IdleTimeout::try_from(QUIC_IDLE).ok());
     t.keep_alive_interval(Some(QUIC_KEEP_ALIVE));
+    // a guest needs one stream at a time (a new one after a reconnect, while the old one closes)
+    t.max_concurrent_bidi_streams(STREAMS_PER_CONNECTION.into());
+    t.max_concurrent_uni_streams(0u32.into());
     Arc::new(t)
 }
 
@@ -244,6 +251,8 @@ struct Hosting {
     allowed: Allowed,
     /// Ways in at once (QUIC streams and tunnels): the room holds no more.
     gate: Arc<Semaphore>,
+    /// QUIC connections at once, whoever knows this app's address tries.
+    max_connections: usize,
     raw: std::net::UdpSocket,
 }
 
@@ -260,7 +269,7 @@ impl HostLink {
         let (stream, token, claim) = register(stream, room, [0; 16]).await?;
         let (socket, raw) = udp().map_err(|e| failed(&e))?;
         let endpoint = endpoint(socket, Some(server_config().map_err(HostError::Failed)?)).map_err(|e| failed(&e))?;
-        let hosting = Arc::new(Hosting { server: addr, relay_port, allowed, gate: Arc::new(Semaphore::new(max_in)), raw });
+        let hosting = Arc::new(Hosting { server: addr, relay_port, allowed, gate: Arc::new(Semaphore::new(max_in)), max_connections: max_in.saturating_mul(CONNECTIONS_PER_WAY_IN), raw });
         let control = tokio::spawn(control(hosting.clone(), room, stream, token, claim));
         let accept = tokio::spawn(accept_quic(endpoint.clone(), hosting.clone()));
         Ok(Self { endpoint, hosting, accept, rooms: vec![(room, control)] })
@@ -400,6 +409,10 @@ async fn tunnel_in(h: Arc<Hosting>, id: u64) {
 
 async fn accept_quic(endpoint: quinn::Endpoint, h: Arc<Hosting>) {
     while let Some(incoming) = endpoint.accept().await {
+        if endpoint.open_connections() >= h.max_connections {
+            incoming.refuse();
+            continue;
+        }
         let h = h.clone();
         tokio::spawn(async move {
             let Ok(conn) = incoming.await else { return };
@@ -595,6 +608,30 @@ mod tests {
                 other => return Some(other),
             }
         }
+    }
+
+    /// A QUIC connection straight to the host's endpoint, as anyone who knows its address can try.
+    async fn knock(link: &HostLink) -> Option<quinn::Connection> {
+        let port = link.endpoint.local_addr().unwrap().port();
+        let (socket, _raw) = udp().unwrap();
+        let mut endpoint = endpoint(socket, None).unwrap();
+        endpoint.set_default_client_config(client_config().unwrap());
+        let connecting = endpoint.connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SERVER_NAME).ok()?;
+        let conn = tokio::time::timeout(Duration::from_secs(3), connecting).await.ok()?.ok()?;
+        // (a refused one may still finish its handshake: it is closed right after)
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        conn.close_reason().is_none().then_some(conn)
+    }
+
+    #[tokio::test]
+    async fn the_host_takes_no_more_connections_than_its_room_could_use() {
+        let server = server().await;
+        let (link, _opener) = host(&server, 1).await;
+        let mut kept = Vec::new();
+        for _ in 0..2 {
+            kept.push(knock(&link).await.expect("room for this one"));
+        }
+        assert!(knock(&link).await.is_none(), "one connection too many was taken");
     }
 
     #[tokio::test]
