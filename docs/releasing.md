@@ -8,8 +8,8 @@ GitHub Actions builds every download from a tag (`.github/workflows/release.yml`
 2. Tag the commit and push the tag:
 
    ```sh
-   git tag v1.4.0
-   git push origin v1.4.0
+   git tag v1.5.0
+   git push origin v1.5.0
    ```
 
 3. The workflow checks that the tag matches the version, runs the tests, then builds on its own
