@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Oxytide
+Comment=A simple, native TIDAL client
+Exec=oxytide %u
+Icon=oxytide
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+MimeType=x-scheme-handler/spotify;x-scheme-handler/tidal;
+StartupWMClass=oxytide

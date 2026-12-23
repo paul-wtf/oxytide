@@ -73,6 +73,8 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 
 **macOS** (11 or newer, Apple silicon and Intel): the same line as on Linux puts `Oxytide.app` in your Applications folder. You can also download `oxytide-macos-universal.zip` from the [latest release](https://github.com/wildesPepega/oxytide/releases/latest) and drag `Oxytide.app` to Applications. Oxytide is not notarized by Apple, so macOS refuses the downloaded app on its first start: open *System Settings → Privacy & Security* and click *Open Anyway* next to Oxytide (once; updates install without asking). The install line does not need this step.
 
+**Nix** (NixOS, nix-darwin or Nix with flakes anywhere): `nix run github:wildesPepega/oxytide` starts it. To keep it, add the flake to your inputs and put `oxytide.packages.${pkgs.stdenv.hostPlatform.system}.default` into `environment.systemPackages` or `home.packages`, or apply `oxytide.overlays.default`, which adds `pkgs.oxytide`. The flake follows the main branch; `github:wildesPepega/oxytide/v1.4.0` pins a release. Nix builds Oxytide from source, and that copy doesn't update itself: `nix flake update` brings the new version. On macOS the package contains `Oxytide.app`. On Linux outside NixOS, OpenGL programs from Nix need [nixGL](https://github.com/nix-community/nixGL) to find the graphics driver. The flake also builds the jam server (`.#jam-server`).
+
 **Signing in:** Oxytide shows a code and opens TIDAL's login page in your browser; confirm there, and you are in. Your password never touches Oxytide, and your login stays on your computer (`settings.json` in `~/.config/oxytide/`, `%APPDATA%\oxytide\` or `~/Library/Application Support/oxytide/`).
 
 <details>
@@ -101,7 +103,7 @@ cd oxytide
 cargo build --release
 ```
 
-The program ends up in `target/release/oxytide`; `oxytide --register` adds the menu entry. On Linux you need the ALSA development headers (`libasound2-dev` or `alsa-lib`). Windows builds are cross-compiled with `cargo build --release --target x86_64-pc-windows-gnu` (MinGW). On a Mac, `scripts/build-macos.sh` builds `Oxytide.app` into `out/macos/` (it needs rustup and the Xcode command line tools).
+The program ends up in `target/release/oxytide`; `oxytide --register` adds the menu entry. On Linux you need the ALSA development headers (`libasound2-dev` or `alsa-lib`). Windows builds are cross-compiled with `cargo build --release --target x86_64-pc-windows-gnu` (MinGW). On a Mac, `scripts/build-macos.sh` builds `Oxytide.app` into `out/macos/` (it needs rustup and the Xcode command line tools). With Nix, `nix develop` opens a shell with everything the build needs, and `nix build` builds the package.
 
 How a release is made: [docs/releasing.md](docs/releasing.md).
 
