@@ -26,6 +26,9 @@ GitHub Actions builds every download from a tag (`.github/workflows/release.yml`
    **draft** release of the tag. GitHub's macOS runners can keep a job queued for a long time, so
    the release doesn't wait for them: the zip and its line in `SHA256SUMS` are added once the
    macOS job is done.
+   If no runner takes the job, GitHub cancels it after about 15 minutes ("The job was not
+   acquired by Runner"). *Re-run failed jobs* on the run's page tries again, and the zip still
+   goes into the same release.
 4. Write the release notes in the draft and publish it once `oxytide-macos-universal.zip` is
    there. Until you publish it nobody sees it, and the apps' update check ignores it.
 
