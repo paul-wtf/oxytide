@@ -22,9 +22,12 @@ GitHub Actions builds every download from a tag (`.github/workflows/release.yml`
    | `oxytide-macos-universal.zip` | macOS, `scripts/build-macos.sh` |
    | `oxytide-jam-server-*` | Ubuntu, `scripts/build-jam-server.sh` |
 
-   and adds `SHA256SUMS`. About 15 minutes later all of it is in a **draft** release of the tag.
-4. Write the release notes in the draft and publish it. Until then nobody sees it, and the apps'
-   update check ignores it.
+   and adds `SHA256SUMS`. About 15 minutes later everything except the macOS app is in a
+   **draft** release of the tag. GitHub's macOS runners can keep a job queued for a long time, so
+   the release doesn't wait for them: the zip and its line in `SHA256SUMS` are added once the
+   macOS job is done.
+4. Write the release notes in the draft and publish it once `oxytide-macos-universal.zip` is
+   there. Until you publish it nobody sees it, and the apps' update check ignores it.
 
 If a release for the tag already exists when you push it, the workflow adds the files to it
 instead of making a draft. If that release is already published, the files go public as soon as
@@ -33,7 +36,8 @@ the builds finish.
 Clippy also runs, but its warnings don't stop the release. They show up as annotations on the run.
 
 To build without releasing, start the workflow by hand (*Actions → Release → Run workflow*). The
-files are then attached to the run as the artifact `release`.
+files are then attached to the run as the artifact `release`, the macOS app separately as
+`macos`.
 
 ## macOS signing
 
