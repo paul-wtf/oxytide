@@ -52,6 +52,8 @@ rustPlatform.buildRustPackage {
     ];
   buildInputs = lib.optionals isLinux [ alsa-lib ];
 
+  # the tests reach their local HTTP servers only with debug assertions (src/manifest.rs, src/http.rs)
+  checkType = "debug";
   preCheck = ''
     export HOME=$TMPDIR
   '';
