@@ -59,7 +59,7 @@ carries the connection after all, the same way it carries a normal jam.
 The switch is in the *Start a jam* dialog, and in the jam's panel under *Settings*, where whoever
 started the jam can turn it on and off while everyone keeps listening. The panel shows how you are
 connected: *Direct*, *Through the server*, *Local network*, or *Via server* for a normal jam. A
-server from 1.3.0 cannot do this yet; the app then says so and the jam goes through the server.
+server from 1.3.0 or older cannot do this; the app then says so and the jam goes through the server.
 
 The server has to see everyone's public address for this. If it runs in the same home network as
 the one who starts the jam, it sees a private address instead, and those jams always go through
